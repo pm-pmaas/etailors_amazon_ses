@@ -16,6 +16,7 @@ use Mautic\CoreBundle\Helper\PathsHelper;
 use Mautic\EmailBundle\Entity\Email as MauticEmail;
 use Mautic\EmailBundle\Mailer\Message\MauticMessage;
 use Mautic\LeadBundle\Entity\Lead;
+use MauticPlugin\AmazonSesBundle\Mailer\Factory\AmazonSesTransportFactory;
 use MauticPlugin\AmazonSesBundle\Mailer\Transport\AmazonSesTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -25,6 +26,7 @@ use Psr\Log\NullLogger;
 use Symfony\Component\Mailer\Envelope;
 use Symfony\Component\Mailer\Exception\TransportException;
 use Symfony\Component\Mailer\SentMessage;
+use Symfony\Component\Mailer\Transport\Dsn;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
 
@@ -217,6 +219,82 @@ class AmazonSesTransportTest extends TestCase
             'SendingPausedException'             => [self::sesError(400, 'SendingPausedException', 'Sending paused.')],
             'NotFoundException'                  => [self::sesError(404, 'NotFoundException', 'Not found.')],
             'AccessDeniedException (403)'        => [self::sesError(403, 'AccessDeniedException', 'Access denied.')],
+        ];
+    }
+
+    /**
+     * @dataProvider provideInlineRetries
+     */
+    #[DataProvider('provideInlineRetries')]
+    public function testTransientErrorIsRetriedUpToTheConfiguredCount(int $inlineRetries): void
+    {
+        $handler = new MockHandler(array_map(static fn () => self::noAnswerError(), range(1, 8)));
+        $client  = new SesV2Client([
+            'version'     => 'latest',
+            'region'      => 'eu-west-1',
+            'credentials' => ['key' => 'access-key', 'secret' => 'secret-key'],
+            'handler'     => $handler,
+            'retries'     => 0,
+        ]);
+
+        try {
+            $this->createTransportForClient($client, ['inlineRetries' => $inlineRetries])->send($this->sendableMessage());
+            $this->fail('Expected TransportException.');
+        } catch (TransportException) {
+            $this->assertCount(8 - ($inlineRetries + 1), $handler);
+        }
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function provideInlineRetries(): array
+    {
+        return [
+            'no inline retry' => [0],
+            'one'             => [1],
+            'five'            => [5],
+        ];
+    }
+
+    /**
+     * Worst case number of SES calls = sdk_max_attempts x (inline_retries + 1).
+     *
+     * @param array<string, string> $options DSN options
+     *
+     * @dataProvider provideWorstCase
+     */
+    #[DataProvider('provideWorstCase')]
+    public function testWorstCaseNumberOfCalls(array $options, int $expectedCalls): void
+    {
+        $handler = new MockHandler(array_map(
+            static fn () => static fn ($command) => new AwsException('No answer', $command, ['connection_error' => true]),
+            range(1, 13)
+        ));
+        $dsn        = new Dsn('mautic+ses+api', 'default', 'access-key', 'secret-key', null, $options + ['region' => 'eu-west-1']);
+        $reflection = new \ReflectionClass(AmazonSesTransportFactory::class);
+        $factory    = $reflection->newInstanceWithoutConstructor();
+        $client     = $factory->initAmazonClient($dsn, $handler);
+        $retries    = (new \ReflectionMethod(AmazonSesTransportFactory::class, 'getInlineRetries'))->invoke($factory, $dsn);
+
+        try {
+            $this->createTransportForClient($client, ['inlineRetries' => $retries])->send($this->sendableMessage());
+            $this->fail('Expected TransportException.');
+        } catch (TransportException) {
+            $this->assertSame($expectedCalls, 13 - count($handler));
+        }
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, int}>
+     */
+    public static function provideWorstCase(): array
+    {
+        return [
+            'defaults'                     => [[], 12],
+            'sdk 1 attempt, 3 retries'     => [['sdk_max_attempts' => '1'], 4],
+            'sdk 2 attempts, 1 retry'      => [['sdk_max_attempts' => '2', 'inline_retries' => '1'], 4],
+            'sdk 1 attempt, no retry'      => [['sdk_max_attempts' => '1', 'inline_retries' => '0'], 1],
         ];
     }
 
@@ -750,10 +828,26 @@ class AmazonSesTransportTest extends TestCase
             'handler'     => $handler,
             'retries'     => $sdkRetries,
         ]);
+
+        return $this->createTransportForClient($client, [], $cacheDir, $logger);
+    }
+
+    /**
+     * Creates a transport for the given SES client, without retry delays.
+     *
+     * @param array<string, mixed> $settings transport settings added to a high send rate
+     */
+    private function createTransportForClient(
+        SesV2Client $client,
+        array $settings = [],
+        ?string $cacheDir = null,
+        ?LoggerInterface $logger = null,
+    ): AmazonSesTransport {
         $pathsHelper = $this->createMock(PathsHelper::class);
         $pathsHelper->method('getSystemPath')->willReturn($cacheDir ?? sys_get_temp_dir());
+        $settings += ['maxSendRate' => 1000];
 
-        return new class($client, $this->createMock(EntityManagerInterface::class), $pathsHelper, $this->createMock(EventDispatcherInterface::class), $logger ?? new NullLogger(), ['maxSendRate' => 1000]) extends AmazonSesTransport {
+        return new class($client, $this->createMock(EntityManagerInterface::class), $pathsHelper, $this->createMock(EventDispatcherInterface::class), $logger ?? new NullLogger(), $settings) extends AmazonSesTransport {
             protected function sleepBeforeRetry(int $microseconds): void
             {
             }

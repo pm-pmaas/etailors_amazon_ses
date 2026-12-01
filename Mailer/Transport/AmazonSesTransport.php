@@ -180,6 +180,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                 $microBatchSize = max(1, (int) ceil($rate / 10));
                 $batches = array_chunk($commands, $microBatchSize);
                 $bucketFile = $this->pathsHelper->getSystemPath('cache', true) . '/ses_token_bucket.json';
+                $inlineRetries = max(0, (int) ($this->settings['inlineRetries'] ?? 3));
 
                 foreach ($batches as $bi => $batchCommands) {
                     $batchFailures = [];
@@ -207,7 +208,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                         $initialFailCount  = count($batchFailures);
                         $permanentFailures = [];
                         $retryDelay = 1000000;
-                        for ($attempt = 1; $attempt <= 3 && !empty($batchFailures); $attempt++) {
+                        for ($attempt = 1; $attempt <= $inlineRetries && !empty($batchFailures); $attempt++) {
                             // A permanent error fails the same way again, so it is not retried.
                             foreach ($batchFailures as $index => $failure) {
                                 if (!$this->isTransientFailure($failure['reason'])) {
@@ -220,8 +221,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                             }
 
                             $this->logger->error(sprintf(
-                                '%d SES sends failed, inline retry %d/3 after %dms',
-                                count($batchFailures), $attempt, $retryDelay / 1000
+                                '%d SES sends failed, inline retry %d/%d after %dms',
+                                count($batchFailures), $attempt, $inlineRetries, $retryDelay / 1000
                             ));
                             $this->sleepBeforeRetry($retryDelay);
                             $retryDelay *= 2;
@@ -246,8 +247,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
 
                             if (empty($batchFailures)) {
                                 $this->logger->error(sprintf(
-                                    'All %d recovered on retry %d/3',
-                                    count($retryCommands), $attempt
+                                    'All %d recovered on retry %d/%d',
+                                    count($retryCommands), $attempt, $inlineRetries
                                 ));
                                 break;
                             }
