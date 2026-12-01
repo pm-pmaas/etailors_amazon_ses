@@ -250,7 +250,8 @@ class AmazonSesTransportFactoryTest extends TestCase
         $translator = $this->createMock(TranslatorInterface::class);
         $translator->method('trans')->willReturnArgument(0);
         $factory = new AmazonSesTransportFactory(
-            $this->createMock(TransportCallback::class),
+            // TransportCallback is final in Mautic 7, so it cannot be mocked. The factory does not use it.
+            (new \ReflectionClass(TransportCallback::class))->newInstanceWithoutConstructor(),
             $this->createMock(EventDispatcherInterface::class),
             $translator,
             $this->createMock(EntityManagerInterface::class),
