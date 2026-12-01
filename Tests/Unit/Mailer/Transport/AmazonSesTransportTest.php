@@ -17,6 +17,7 @@ use Mautic\EmailBundle\Entity\Email as MauticEmail;
 use Mautic\EmailBundle\Mailer\Message\MauticMessage;
 use Mautic\LeadBundle\Entity\Lead;
 use MauticPlugin\AmazonSesBundle\Mailer\Transport\AmazonSesTransport;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Log\LoggerInterface;
@@ -82,7 +83,7 @@ class AmazonSesTransportTest extends TestCase
         $transport = $this->createTransportWithLogger(new NullLogger());
 
         $this->expectException(TransportException::class);
-        $this->expectExceptionMessage('Unable to send an email: All 2 sends failed for this batch after inline retry.');
+        $this->expectExceptionMessage('Unable to send an email: All 2 sends failed for this batch.');
 
         $this->invokeProcessFailures($transport, ['first@example.com', 'second@example.com'], 2, new \RuntimeException('second'));
     }
@@ -124,21 +125,16 @@ class AmazonSesTransportTest extends TestCase
     public function testSendFailureKeepsSesErrorAsDirectCause(): void
     {
         $lastError = $this->sesError(400, 'MessageRejected', 'Email address is not verified.');
-        $handler   = new MockHandler([
-            $this->sesError(400, 'MessageRejected', 'Email address is not verified.'),
-            $this->sesError(400, 'MessageRejected', 'Email address is not verified.'),
-            $this->sesError(400, 'MessageRejected', 'Email address is not verified.'),
-            $lastError,
-        ]);
+        $handler   = new MockHandler([$lastError]);
 
         try {
             $this->createSendingTransport($handler)->send($this->sendableMessage());
             $this->fail('Expected TransportException.');
         } catch (TransportException $exception) {
-            $this->assertCount(0, $handler, 'Expected 1 send and 3 inline retries.');
+            $this->assertCount(0, $handler, 'Expected 1 send without inline retry.');
             $this->assertSame($lastError, $exception->getPrevious());
             $this->assertSame(
-                'Unable to send an email: All 1 sends failed for this batch after inline retry. '
+                'Unable to send an email: All 1 sends failed for this batch. '
                 .'Last error: SES answered with HTTP 400 MessageRejected: Email address is not verified.',
                 $exception->getMessage()
             );
@@ -161,6 +157,98 @@ class AmazonSesTransportTest extends TestCase
                 $exception->getMessage()
             );
         }
+    }
+
+    /**
+     * @dataProvider provideTransientErrors
+     */
+    #[DataProvider('provideTransientErrors')]
+    public function testTransientErrorIsRetriedInline(AwsException $error): void
+    {
+        $handler = new MockHandler([$error, new Result(['MessageId' => 'id'])]);
+
+        $this->assertNotNull($this->createSendingTransport($handler)->send($this->sendableMessage()));
+        $this->assertCount(0, $handler, 'Expected 1 send and 1 inline retry.');
+    }
+
+    /**
+     * @return array<string, array{AwsException}>
+     */
+    public static function provideTransientErrors(): array
+    {
+        return [
+            'no answer'              => [self::noAnswerError()],
+            'no response, cURL 56'   => [new AwsException('Error executing "SendEmail": cURL error 56: Recv failure', new Command('SendEmail'))],
+            'HTTP 500'               => [self::sesError(500, 'InternalFailure', 'Internal failure.')],
+            'HTTP 503'               => [self::sesError(503, 'ServiceUnavailable', 'Service unavailable.')],
+            'TooManyRequests (429)'  => [self::sesError(429, 'TooManyRequestsException', 'Too many requests.')],
+            'ThrottlingException'    => [self::sesError(400, 'ThrottlingException', 'Rate exceeded.')],
+            'LimitExceededException' => [self::sesError(400, 'LimitExceededException', 'Limit exceeded.')],
+        ];
+    }
+
+    /**
+     * @dataProvider providePermanentErrors
+     */
+    #[DataProvider('providePermanentErrors')]
+    public function testPermanentErrorFailsAfterOneCall(AwsException $error): void
+    {
+        $handler = new MockHandler([$error, new Result(['MessageId' => 'id'])]);
+
+        try {
+            $this->createSendingTransport($handler)->send($this->sendableMessage());
+            $this->fail('Expected TransportException.');
+        } catch (TransportException $exception) {
+            $this->assertSame($error, $exception->getPrevious());
+            $this->assertCount(1, $handler, 'Expected 1 send without inline retry.');
+        }
+    }
+
+    /**
+     * @return array<string, array{AwsException}>
+     */
+    public static function providePermanentErrors(): array
+    {
+        return [
+            'MessageRejected'                    => [self::sesError(400, 'MessageRejected', 'Email address is not verified.')],
+            'BadRequestException'                => [self::sesError(400, 'BadRequestException', 'Bad request.')],
+            'MailFromDomainNotVerifiedException' => [self::sesError(400, 'MailFromDomainNotVerifiedException', 'Not verified.')],
+            'AccountSuspendedException'          => [self::sesError(400, 'AccountSuspendedException', 'Account suspended.')],
+            'SendingPausedException'             => [self::sesError(400, 'SendingPausedException', 'Sending paused.')],
+            'NotFoundException'                  => [self::sesError(404, 'NotFoundException', 'Not found.')],
+            'AccessDeniedException (403)'        => [self::sesError(403, 'AccessDeniedException', 'Access denied.')],
+        ];
+    }
+
+    public function testRetryStopsWhenTransientErrorTurnsPermanent(): void
+    {
+        $permanent = self::sesError(400, 'MessageRejected', 'Email address is not verified.');
+        $handler   = new MockHandler([
+            self::sesError(503, 'ServiceUnavailable', 'Service unavailable.'),
+            $permanent,
+            new Result(['MessageId' => 'id']),
+        ]);
+
+        try {
+            $this->createSendingTransport($handler)->send($this->sendableMessage());
+            $this->fail('Expected TransportException.');
+        } catch (TransportException $exception) {
+            $this->assertSame($permanent, $exception->getPrevious());
+            $this->assertCount(1, $handler, 'Expected 1 send and 1 inline retry.');
+        }
+    }
+
+    public function testErrorTheSdkTreatsAsRetryableIsRetriedInline(): void
+    {
+        // "RequestLimitExceeded" is not in the plugin fallback list; only the SDK retry middleware marks it retryable.
+        $error   = self::sesError(400, 'RequestLimitExceeded', 'Request limit exceeded.');
+        $handler = new MockHandler([$error, new Result(['MessageId' => 'id'])]);
+
+        $transport = $this->createSendingTransport($handler, null, ['mode' => 'legacy', 'max_attempts' => 1]);
+
+        $this->assertNotNull($transport->send($this->sendableMessage()));
+        $this->assertTrue($error->isMaxRetriesExceeded());
+        $this->assertCount(0, $handler, 'Expected 1 send and 1 inline retry.');
     }
 
     public function testPartialFailureRetriesOnlyTheFailedRecipient(): void
@@ -191,6 +279,45 @@ class AmazonSesTransportTest extends TestCase
         $this->assertNotNull($sentMessage);
         $this->assertSame(['a@example.com', 'b@example.com', 'b@example.com'], $sentTo);
         $this->assertCount(0, $handler);
+    }
+
+    public function testMixedBatchRetriesOnlyTheTransientFailure(): void
+    {
+        $sentTo  = [];
+        $send    = function (int $call) use (&$sentTo): callable {
+            return function (CommandInterface $command) use (&$sentTo, $call) {
+                $recipient = $command['Destination']['ToAddresses'][0];
+                $sentTo[]  = $recipient;
+
+                if ('a@example.com' === $recipient) {
+                    return self::sesError(400, 'MessageRejected', 'Email address is not verified.');
+                }
+
+                return 1 === $call
+                    ? new AwsException('Error executing "SendEmail"', $command, ['connection_error' => true])
+                    : new Result(['MessageId' => 'id']);
+            };
+        };
+        $handler = new MockHandler([$send(1), $send(1), $send(2)]);
+        $logger  = new RecordingLogger();
+        $message = (new MauticMessage())
+            ->from('sender@example.com')
+            ->to('a@example.com')
+            ->subject('Test')
+            ->text('Test')
+            ->html('<p>Test</p>');
+        $message->addMetadata('a@example.com', ['name' => '', 'hashId' => 'hash-a', 'tokens' => []]);
+        $message->addMetadata('b@example.com', ['name' => '', 'hashId' => 'hash-b', 'tokens' => []]);
+
+        $sentMessage = $this->createSendingTransport($handler, null, 0, $logger)->send($message);
+
+        $this->assertNotNull($sentMessage);
+        $this->assertSame(['a@example.com', 'b@example.com', 'b@example.com'], $sentTo);
+        $this->assertCount(0, $handler);
+        $this->assertContains(
+            ['level' => 'error', 'message' => '1 of 2 recipients failed: a@example.com'],
+            $logger->records
+        );
     }
 
     public function testTokenBucketErrorKeepsPrefixAndCause(): void
@@ -229,21 +356,13 @@ class AmazonSesTransportTest extends TestCase
 
     public function testPartialBatchFailureIsLoggedWithoutRetryingAcceptedRecipients(): void
     {
-        $logger = new class extends NullLogger {
-            /** @var array<int, array{level: mixed, message: string}> */
-            public array $records = [];
-
-            public function log($level, $message, array $context = []): void
-            {
-                $this->records[] = ['level' => $level, 'message' => (string) $message];
-            }
-        };
+        $logger    = new RecordingLogger();
         $transport = $this->createTransportWithLogger($logger);
 
         $this->invokeProcessFailures($transport, ['failed@example.com'], 2, new \RuntimeException('failed'));
 
         $this->assertSame([
-            ['level' => 'error', 'message' => '1 of 2 recipients failed after inline retry: failed@example.com'],
+            ['level' => 'error', 'message' => '1 of 2 recipients failed: failed@example.com'],
         ], $logger->records);
     }
 
@@ -604,7 +723,7 @@ class AmazonSesTransportTest extends TestCase
         return $transport;
     }
 
-    private function sesError(int $status, string $code, string $message): AwsException
+    private static function sesError(int $status, string $code, string $message): AwsException
     {
         return new AwsException('Error executing "SendEmail"', new Command('SendEmail'), [
             'response' => new Response($status),
@@ -614,21 +733,27 @@ class AmazonSesTransportTest extends TestCase
     }
 
     /**
-     * Creates a transport that sends through the SDK mock handler, without SDK retries and retry delays.
+     * Creates a transport that sends through the SDK mock handler, without retry delays.
+     *
+     * @param int|array<string, mixed> $sdkRetries SDK "retries" client option, 0 disables SDK retries
      */
-    private function createSendingTransport(MockHandler $handler, ?string $cacheDir = null): AmazonSesTransport
-    {
+    private function createSendingTransport(
+        MockHandler $handler,
+        ?string $cacheDir = null,
+        int|array $sdkRetries = 0,
+        ?LoggerInterface $logger = null,
+    ): AmazonSesTransport {
         $client = new SesV2Client([
             'version'     => 'latest',
             'region'      => 'eu-west-1',
             'credentials' => ['key' => 'access-key', 'secret' => 'secret-key'],
             'handler'     => $handler,
-            'retries'     => 0,
+            'retries'     => $sdkRetries,
         ]);
         $pathsHelper = $this->createMock(PathsHelper::class);
         $pathsHelper->method('getSystemPath')->willReturn($cacheDir ?? sys_get_temp_dir());
 
-        return new class($client, $this->createMock(EntityManagerInterface::class), $pathsHelper, $this->createMock(EventDispatcherInterface::class), new NullLogger(), ['maxSendRate' => 1000]) extends AmazonSesTransport {
+        return new class($client, $this->createMock(EntityManagerInterface::class), $pathsHelper, $this->createMock(EventDispatcherInterface::class), $logger ?? new NullLogger(), ['maxSendRate' => 1000]) extends AmazonSesTransport {
             protected function sleepBeforeRetry(int $microseconds): void
             {
             }
@@ -644,7 +769,7 @@ class AmazonSesTransportTest extends TestCase
             ->text('Test');
     }
 
-    private function noAnswerError(): AwsException
+    private static function noAnswerError(): AwsException
     {
         return new AwsException(
             'Error executing "SendEmail": cURL error 28: Operation timed out',

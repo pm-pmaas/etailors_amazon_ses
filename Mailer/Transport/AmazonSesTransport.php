@@ -202,11 +202,23 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                     $promise = $pool->promise();
                     $promise->wait();
 
-                    // Inline retry for transient SES failures (network glitch, 429, etc.)
+                    // Inline retry for transient SES failures only (no answer, 5xx, throttling)
                     if (!empty($batchFailures)) {
-                        $initialFailCount = count($batchFailures);
+                        $initialFailCount  = count($batchFailures);
+                        $permanentFailures = [];
                         $retryDelay = 1000000;
                         for ($attempt = 1; $attempt <= 3 && !empty($batchFailures); $attempt++) {
+                            // A permanent error fails the same way again, so it is not retried.
+                            foreach ($batchFailures as $index => $failure) {
+                                if (!$this->isTransientFailure($failure['reason'])) {
+                                    $permanentFailures[] = $failure;
+                                    unset($batchFailures[$index]);
+                                }
+                            }
+                            if (empty($batchFailures)) {
+                                break;
+                            }
+
                             $this->logger->error(sprintf(
                                 '%d SES sends failed, inline retry %d/3 after %dms',
                                 count($batchFailures), $attempt, $retryDelay / 1000
@@ -241,7 +253,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                             }
                         }
 
-                        $recovered = $initialFailCount - count($batchFailures);
+                        $batchFailures = array_merge($permanentFailures, $batchFailures);
+                        $recovered     = $initialFailCount - count($batchFailures);
                         if ($recovered > 0) {
                             $this->logger->error(sprintf(
                                 '%d/%d recovered by inline retry, %d permanently failed',
@@ -472,7 +485,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         // A total failure cannot duplicate a successful delivery, so surface it
         // to Messenger for retry instead of silently losing the whole batch.
         if ($attempted > 0 && count($failures) >= $attempted) {
-            $message = sprintf('Unable to send an email: All %d sends failed for this batch after inline retry.', count($failures));
+            $message = sprintf('Unable to send an email: All %d sends failed for this batch.', count($failures));
             if (null !== $lastReason) {
                 $message .= ' Last error: '.$this->describeFailure($lastReason);
             }
@@ -483,7 +496,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         // Partial failure must not retry the complete envelope because that would
         // resend every recipient that SES already accepted.
         $this->logger->error(sprintf(
-            '%d of %d recipients failed after inline retry: %s',
+            '%d of %d recipients failed: %s',
             count($failures),
             $attempted,
             implode(', ', $failures)
@@ -496,6 +509,30 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
     protected function sleepBeforeRetry(int $microseconds): void
     {
         usleep($microseconds);
+    }
+
+    /**
+     * Tells if a failed SES call may succeed when retried: no answer, HTTP 5xx or throttling.
+     * Matches describeFailure(): a call without a response counts as "no answer".
+     */
+    private function isTransientFailure(\Throwable $reason): bool
+    {
+        if (!$reason instanceof AwsException) {
+            return false;
+        }
+
+        // The SDK sets this flag on errors it treats as retryable once its own attempts are used up.
+        if ($reason->isMaxRetriesExceeded() || $reason->isConnectionError() || null === $reason->getResponse()) {
+            return true;
+        }
+
+        // Fallback when the SDK did not set the flag: SDK "retries" set to 0, or the retry
+        // quota of the SDK "standard" mode ran out.
+        $status = (int) $reason->getStatusCode();
+
+        return 429 === $status
+            || $status >= 500
+            || in_array($reason->getAwsErrorCode(), ['ThrottlingException', 'LimitExceededException'], true);
     }
 
     /**

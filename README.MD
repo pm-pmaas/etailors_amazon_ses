@@ -187,6 +187,29 @@ This prevents common errors like `TooManyRequests` while maximizing throughput.
 
 ---
 
+## Retry Handling
+
+A failed send is retried inline up to 3 times (after 1 s, 2 s and 4 s), but only
+when the error is transient:
+
+- no answer from SES (connection error or timeout),
+- HTTP 5xx,
+- throttling (HTTP 429, `TooManyRequestsException`, `ThrottlingException`,
+  `LimitExceededException`) and, while AWS SDK retries are enabled, other errors
+  the SDK treats as retryable.
+
+Other errors are not retried inline, for example `MessageRejected`,
+`BadRequestException`, `MailFromDomainNotVerifiedException`,
+`AccountSuspendedException`, `SendingPausedException` or `NotFoundException`.
+
+If some sends of a batch fail, the failed recipients are logged and the batch
+counts as sent. If all sends fail, the transport throws, and Mautic's queue
+(Symfony Messenger) may retry the whole message with its own retry strategy.
+
+Each inline attempt also includes the AWS SDK's own retries (3 attempts by default).
+
+---
+
 ## Debugging
 
 - To troubleshoot email sending or SNS callback issues, check Mautic’s logs:
