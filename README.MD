@@ -197,6 +197,12 @@ This prevents common errors like `TooManyRequests` while maximizing throughput.
 
 - You can also monitor SES and SNS performance in **Amazon CloudWatch**.
 
+- When a send fails, the thrown `TransportException` keeps the original error as
+  as `previous`. When all sends of a batch fail, the exception has the error of the
+  last failed send as its direct `previous`. The message tells the two cases apart:
+  - SES answered with an error: `SES answered with HTTP <status> <AWS error code>: <message>`.
+  - No answer arrived: `no answer from SES (connection error or timeout): <message>`.
+
 ---
 
 ## Contributions & Feedback

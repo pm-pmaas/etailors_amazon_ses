@@ -14,7 +14,6 @@ use Aws\CommandPool;
 use Aws\Credentials\Credentials;
 use Aws\Exception\AwsException;
 use Aws\Result;
-use Aws\Ses\Exception\SesException;
 use Aws\SesV2\SesV2Client;
 use Mautic\EmailBundle\Helper\MailHelper;
 use Mautic\EmailBundle\Mailer\Message\MauticMessage;
@@ -146,6 +145,10 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
     {
         $this->logger->debug('inDosendfunction');
 
+        $failures   = [];
+        $attempted  = 0;
+        $lastReason = null;
+
         try {
             $email = $message->getOriginalMessage();
 
@@ -156,9 +159,6 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
 
             $this->message = $email;
             $this->envelope = $message->getEnvelope();
-
-            $failures  = [];
-            $attempted = 0;
 
             // Handle attachment or non-template emails
             if ($email->getAttachments() || !$this->enableTemplate) {
@@ -192,10 +192,10 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                         'fulfilled' => function (Result $result, $iteratorId) {
                         },
                         'rejected' => function (\Throwable $reason, $iteratorId) use ($batchCommands, &$batchFailures) {
-                            $batchFailures[] = $batchCommands[$iteratorId];
+                            $batchFailures[] = ['command' => $batchCommands[$iteratorId], 'reason' => $reason];
                             $data = $batchCommands[$iteratorId]->toArray();
                             $this->logger->error('Rejected: message to '.implode(',', $data['Destination']['ToAddresses']));
-                            $this->logger->error('AWS SES Error: '.$reason->getMessage());
+                            $this->logger->error('AWS SES Error: '.$this->describeFailure($reason));
                         },
                     ]);
 
@@ -211,22 +211,22 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                                 '%d SES sends failed, inline retry %d/3 after %dms',
                                 count($batchFailures), $attempt, $retryDelay / 1000
                             ));
-                            usleep($retryDelay);
+                            $this->sleepBeforeRetry($retryDelay);
                             $retryDelay *= 2;
 
-                            $retryCommands = $batchFailures;
+                            $retryCommands = array_column($batchFailures, 'command');
                             $batchFailures = [];
                             $retryPool = new CommandPool($this->client, $retryCommands, [
                                 'concurrency' => count($retryCommands),
                                 'fulfilled' => function (Result $result, $iteratorId) {
                                 },
                                 'rejected' => function (\Throwable $reason, $iteratorId) use ($retryCommands, &$batchFailures) {
-                                    $batchFailures[] = $retryCommands[$iteratorId];
+                                    $batchFailures[] = ['command' => $retryCommands[$iteratorId], 'reason' => $reason];
                                     $data = $retryCommands[$iteratorId]->toArray();
                                     $this->logger->error(sprintf(
                                         'Retry rejected: %s — %s',
                                         $data['Destination']['ToAddresses'][0],
-                                        ($reason instanceof AwsException ? $reason->getAwsErrorMessage() : null) ?: $reason->getMessage()
+                                        $this->describeFailure($reason)
                                     ));
                                 },
                             ]);
@@ -248,23 +248,23 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                                 $recovered, $initialFailCount, count($batchFailures)
                             ));
                         }
-                        foreach ($batchFailures as $failedCmd) {
-                            $data = $failedCmd->toArray();
+                        foreach ($batchFailures as $failure) {
+                            $data       = $failure['command']->toArray();
                             $failures[] = $data['Destination']['ToAddresses'][0];
+                            $lastReason = $failure['reason'];
                         }
                     }
                 }
             }
-
-            $this->processFailures($failures, $attempted);
-        } catch (SesException $exception) {
-            $message = $exception->getAwsErrorMessage() ?: $exception->getMessage();
-            $code = $exception->getStatusCode() ?: $exception->getCode();
-            throw new TransportException(sprintf('Unable to send an email: %s (code %s).', $message, $code));
+        } catch (AwsException $exception) {
+            throw new TransportException(sprintf('Unable to send an email: %s.', $this->describeFailure($exception)), 0, $exception);
         } catch (\Exception $exception) {
             $this->logger->info($exception);
-            throw new TransportException(sprintf('Unable to send an email: %s .', $exception->getMessage(), $exception->getCode()));
+            throw new TransportException(sprintf('Unable to send an email: %s .', $exception->getMessage()), 0, $exception);
         }
+
+        // Outside the try block, so its exception keeps the SES error as its direct cause.
+        $this->processFailures($failures, $attempted, $lastReason);
     }
 
     /**
@@ -460,9 +460,10 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
     }
 
     /**
-     * @param array<string|int, mixed> $failures
+     * @param string[]        $failures   recipients whose send failed
+     * @param \Throwable|null $lastReason error of the last failed send
      */
-    private function processFailures(array $failures, int $attempted = 0): void
+    private function processFailures(array $failures, int $attempted = 0, ?\Throwable $lastReason = null): void
     {
         if (empty($failures)) {
             return;
@@ -471,10 +472,12 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         // A total failure cannot duplicate a successful delivery, so surface it
         // to Messenger for retry instead of silently losing the whole batch.
         if ($attempted > 0 && count($failures) >= $attempted) {
-            throw new TransportException(sprintf(
-                'SES rejected all %d recipients of this batch after inline retry.',
-                count($failures)
-            ));
+            $message = sprintf('Unable to send an email: All %d sends failed for this batch after inline retry.', count($failures));
+            if (null !== $lastReason) {
+                $message .= ' Last error: '.$this->describeFailure($lastReason);
+            }
+
+            throw new TransportException($message, 0, $lastReason);
         }
 
         // Partial failure must not retry the complete envelope because that would
@@ -485,6 +488,35 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
             $attempted,
             implode(', ', $failures)
         ));
+    }
+
+    /**
+     * Waits before an inline retry. Tests override it to skip the delay.
+     */
+    protected function sleepBeforeRetry(int $microseconds): void
+    {
+        usleep($microseconds);
+    }
+
+    /**
+     * Describes a failed SES call: either SES answered with an error, or no answer arrived.
+     */
+    private function describeFailure(\Throwable $reason): string
+    {
+        if (!$reason instanceof AwsException) {
+            return $reason->getMessage();
+        }
+
+        if ($reason->isConnectionError() || null === $reason->getResponse()) {
+            return sprintf('no answer from SES (connection error or timeout): %s', $reason->getMessage());
+        }
+
+        return sprintf(
+            'SES answered with HTTP %d %s: %s',
+            $reason->getStatusCode(),
+            $reason->getAwsErrorCode() ?? 'unknown error code',
+            $reason->getAwsErrorMessage() ?: $reason->getMessage()
+        );
     }
 
     /**
