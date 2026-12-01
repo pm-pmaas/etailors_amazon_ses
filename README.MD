@@ -83,12 +83,8 @@ php bin/console mautic:plugins:reload
    - Optionally set `ratelimit` to override the SES max send rate manually.
    - Optionally set `connect_timeout` to override the maximum time in seconds to connect to AWS SES. Default: `5`.
    - Optionally set `timeout` to override the maximum total time in seconds for an AWS SES HTTP request. Default: `60`.
-   - Optionally set `inline_retries` to the number of inline retries of a send after a transient error
-     (a whole number from `0` to `10`). Default: `3`. See [Retry Handling](#retry-handling).
-   - Optionally set `sdk_max_attempts` to the number of AWS SDK attempts per SES call (a whole number
-     from `1` to `10`). Default: not set, so the AWS SDK default applies (`3`, or `AWS_MAX_ATTEMPTS`
-     when `AWS_RETRY_MODE` is also set). When set, the plugin uses the SDK `legacy` retry mode and ignores
-     `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE`.
+   - Optionally set `inline_retries` (`0` to `10`, default `3`) for inline retries after transient errors. See [Retry Handling](#retry-handling).
+   - Optionally set `sdk_max_attempts` (`1` to `10`, default: AWS SDK default `3`) for AWS SDK attempts per call. When set, `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` are ignored.
    - Set `sns_topic_arn` to the exact SNS topic ARN used for feedback. The callback
      fails closed when no allowed topic is configured. For multiple topics, set
      `amazon_ses_sns_topic_arns` as an array in Mautic's local configuration.
@@ -196,41 +192,19 @@ This prevents common errors like `TooManyRequests` while maximizing throughput.
 
 ## Retry Handling
 
-A failed send is retried inline up to `inline_retries` times (default 3). The waits
-between retries double: 1 s, 2 s, 4 s, and so on. Only transient errors are retried:
+Only transient errors are retried inline: no answer from SES (connection error or timeout), HTTP 5xx and throttling (429, `ThrottlingException`, `LimitExceededException`). Waits double between retries: 1 s, 2 s, 4 s. Other errors, such as `MessageRejected`, fail at once.
 
-- no answer from SES (connection error or timeout),
-- HTTP 5xx,
-- throttling (HTTP 429, `TooManyRequestsException`, `ThrottlingException`,
-  `LimitExceededException`) and, while AWS SDK retries are enabled, other errors
-  the SDK treats as retryable.
+If some sends of a batch fail, they are logged and the batch counts as sent. If all fail, the transport throws and Mautic's queue may retry the message.
 
-Other errors are not retried inline, for example `MessageRejected`,
-`BadRequestException`, `MailFromDomainNotVerifiedException`,
-`AccountSuspendedException`, `SendingPausedException` or `NotFoundException`.
-
-If some sends of a batch fail, the failed recipients are logged and the batch
-counts as sent. If all sends fail, the transport throws, and Mautic's queue
-(Symfony Messenger) may retry the whole message with its own retry strategy.
-
-### Worst Case
-
-Each inline attempt is one AWS SDK call, and the SDK makes up to `sdk_max_attempts`
-attempts per call. When SES does not answer, one send makes at most:
-
-```text
-calls = sdk_max_attempts x (inline_retries + 1)
-```
-
-Each attempt can take up to `timeout` seconds, plus the inline waits and the short
-SDK waits between attempts.
+When SES does not answer, one send makes at most `sdk_max_attempts x (inline_retries + 1)` calls, each up to `timeout` seconds:
 
 | DSN options | Calls | Time with `timeout=60` |
 | --- | --- | --- |
-| defaults (`sdk_max_attempts` not set = 3, `inline_retries=3`) | 12 | about 12 minutes |
+| defaults | 12 | about 12 minutes |
 | `sdk_max_attempts=1` | 4 | about 4 minutes |
-| `sdk_max_attempts=2&inline_retries=1` | 4 | about 4 minutes |
 | `sdk_max_attempts=1&inline_retries=0` | 1 | about 1 minute |
+
+A retry after no answer can deliver the mail twice, because SES may have accepted the first request.
 
 ---
 
@@ -244,11 +218,7 @@ SDK waits between attempts.
 
 - You can also monitor SES and SNS performance in **Amazon CloudWatch**.
 
-- When a send fails, the thrown `TransportException` keeps the original error as
-  as `previous`. When all sends of a batch fail, the exception has the error of the
-  last failed send as its direct `previous`. The message tells the two cases apart:
-  - SES answered with an error: `SES answered with HTTP <status> <AWS error code>: <message>`.
-  - No answer arrived: `no answer from SES (connection error or timeout): <message>`.
+- A failed send throws a `TransportException` with the original error as `previous`. The message starts with `SES answered with HTTP <status> <code>` or `no answer from SES`.
 
 ---
 
