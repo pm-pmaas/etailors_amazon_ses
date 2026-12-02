@@ -26,12 +26,17 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
     const DEFAULT_RATE = 14;
     private const DEFAULT_CONNECT_TIMEOUT = 5.0;
     private const DEFAULT_TIMEOUT = 60.0;
+    private const DEFAULT_INLINE_RETRIES = 3;
+    private const MAX_RETRY_OPTION = 10;
 
     /** @var array<string, SesV2Client> Keyed by AWS region. */
     private array $amazonClients = [];
+    /** @var array<string, int|null> Keyed by AWS region: the sdk_max_attempts each cached client was built with. */
+    private array $amazonClientSdkMaxAttempts = [];
     private TranslatorInterface $translator;
     private PathsHelper $pathsHelper;
     private EntityManagerInterface $entityManager;
+    private int $inlineRetries = self::DEFAULT_INLINE_RETRIES;
 
     public function __construct(
         TransportCallback $transportCallback,
@@ -60,6 +65,7 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
     {
         if (AmazonSesTransport::MAUTIC_AMAZONSES_API_SCHEME === $dsn->getScheme()) {
             $client = $this->initAmazonClient($dsn);
+            $this->inlineRetries = $this->getInlineRetries($dsn);
     
             $manualRate = $dsn->getOption('ratelimit');
     
@@ -103,8 +109,40 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
             $this->pathsHelper,
             $this->dispatcher,
             $this->logger,
-            ['maxSendRate' => $effectiveRate, 'batchMultiplier' => $batchMultiplier]
+            ['maxSendRate' => $effectiveRate, 'batchMultiplier' => $batchMultiplier, 'inlineRetries' => $this->inlineRetries]
         );
+    }
+
+    /**
+     * Returns the number of inline retries of the transport for a transient send failure.
+     */
+    private function getInlineRetries(Dsn $dsn): int
+    {
+        $inlineRetries = $dsn->getOption('inline_retries') ?? self::DEFAULT_INLINE_RETRIES;
+
+        if (false === filter_var($inlineRetries, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => self::MAX_RETRY_OPTION]])) {
+            throw new InvalidArgumentException($this->translator->trans('mautic.amazonses.plugin.inline_retries.invalid', [], 'validators'));
+        }
+
+        return (int) $inlineRetries;
+    }
+
+    /**
+     * Returns the AWS SDK attempts per SES call, or null to keep the SDK default.
+     */
+    private function getSdkMaxAttempts(Dsn $dsn): ?int
+    {
+        $sdkMaxAttempts = $dsn->getOption('sdk_max_attempts');
+
+        if (null === $sdkMaxAttempts) {
+            return null;
+        }
+
+        if (false === filter_var($sdkMaxAttempts, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => self::MAX_RETRY_OPTION]])) {
+            throw new InvalidArgumentException($this->translator->trans('mautic.amazonses.plugin.sdk_max_attempts.invalid', [], 'validators'));
+        }
+
+        return (int) $sdkMaxAttempts;
     }
 
     /**
@@ -240,14 +278,21 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
             throw new InvalidArgumentException($this->translator->trans('mautic.amazonses.plugin.ratelimit.invalid', [], 'validators'));
         }
 
-        if (!isset($this->amazonClients[$dsn_region])) {
+        $sdkMaxAttempts = $this->getSdkMaxAttempts($dsn);
+
+        // Reuse the cached client of this region only when it has the same SDK retry setting.
+        if (!isset($this->amazonClients[$dsn_region])
+            || !array_key_exists($dsn_region, $this->amazonClientSdkMaxAttempts)
+            || $this->amazonClientSdkMaxAttempts[$dsn_region] !== $sdkMaxAttempts
+        ) {
             $config = $this->getAmazonClientConfig($dsn, $dsn_user, $dsn_password, $dsn_region);
 
             if ($handler) {
                 $config['handler'] = $handler;
             }
 
-            $this->amazonClients[$dsn_region] = new SesV2Client($config);
+            $this->amazonClients[$dsn_region]              = new SesV2Client($config);
+            $this->amazonClientSdkMaxAttempts[$dsn_region] = $sdkMaxAttempts;
         }
 
         return $this->amazonClients[$dsn_region];
@@ -266,7 +311,9 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
             throw new InvalidArgumentException($this->translator->trans('mautic.amazonses.plugin.timeout.invalid', [], 'validators'));
         }
 
-        return [
+        $sdkMaxAttempts = $this->getSdkMaxAttempts($dsn);
+
+        $config = [
             'version'     => 'latest',
             'credentials' => CredentialProvider::fromCredentials(new Credentials($dsn_user, $dsn_password)),
             'region'      => $dsn_region ?: $dsn->getOption('region'),
@@ -276,6 +323,13 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
                 'timeout' => (float)$timeout,
             ],
         ];
+
+        // Without the option the SDK keeps its own default (3 attempts).
+        if (null !== $sdkMaxAttempts) {
+            $config['retries'] = ['mode' => 'legacy', 'max_attempts' => $sdkMaxAttempts];
+        }
+
+        return $config;
     }
 
     /**

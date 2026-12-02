@@ -19,6 +19,7 @@ Feel free to suggest improvements or provide feedback — this is my first Mauti
 - Auto-fetch and cache your SES sending quota.
 - Manual override of rate limit with `ratelimit` DSN option.
 - Configurable AWS SES HTTP timeouts with `connect_timeout` and `timeout` DSN options.
+- Configurable retries with `inline_retries` and `sdk_max_attempts` DSN options.
 - Optional retry handling for partial email failures.
 
 ---
@@ -82,6 +83,8 @@ php bin/console mautic:plugins:reload
    - Optionally set `ratelimit` to override the SES max send rate manually.
    - Optionally set `connect_timeout` to override the maximum time in seconds to connect to AWS SES. Default: `5`.
    - Optionally set `timeout` to override the maximum total time in seconds for an AWS SES HTTP request. Default: `60`.
+   - Optionally set `inline_retries` (`0` to `10`, default `3`) for inline retries after transient errors. See [Retry Handling](#retry-handling).
+   - Optionally set `sdk_max_attempts` (`1` to `10`, default: AWS SDK default `3`) for AWS SDK attempts per call. When set, `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` are ignored.
    - Set `sns_topic_arn` to the exact SNS topic ARN used for feedback. The callback
      fails closed when no allowed topic is configured. For multiple topics, set
      `amazon_ses_sns_topic_arns` as an array in Mautic's local configuration.
@@ -187,6 +190,24 @@ This prevents common errors like `TooManyRequests` while maximizing throughput.
 
 ---
 
+## Retry Handling
+
+Only transient errors are retried inline: no answer from SES (connection error or timeout), HTTP 5xx and throttling (429, `ThrottlingException`, `LimitExceededException`). Waits double between retries: 1 s, 2 s, 4 s. Other errors, such as `MessageRejected`, fail at once.
+
+If some sends of a batch fail, they are logged and the batch counts as sent. If all fail, the transport throws and Mautic's queue may retry the message.
+
+When SES does not answer, one send makes at most `sdk_max_attempts x (inline_retries + 1)` calls, each up to `timeout` seconds:
+
+| DSN options | Calls | Time with `timeout=60` |
+| --- | --- | --- |
+| defaults | 12 | about 12 minutes |
+| `sdk_max_attempts=1` | 4 | about 4 minutes |
+| `sdk_max_attempts=1&inline_retries=0` | 1 | about 1 minute |
+
+A retry after no answer can deliver the mail twice, because SES may have accepted the first request.
+
+---
+
 ## Debugging
 
 - To troubleshoot email sending or SNS callback issues, check Mautic’s logs:
@@ -196,6 +217,8 @@ This prevents common errors like `TooManyRequests` while maximizing throughput.
   ```
 
 - You can also monitor SES and SNS performance in **Amazon CloudWatch**.
+
+- A failed send throws a `TransportException` with the original error as `previous`. The message starts with `SES answered with HTTP <status> <code>` or `no answer from SES`.
 
 ---
 
