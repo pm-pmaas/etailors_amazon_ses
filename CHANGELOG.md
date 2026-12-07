@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
 ## [Unreleased]
+### Added
+- Opt-in `bulk=auto` sending with shared SES templates, per-recipient raw fallback, configurable batch size and concurrency, and a durable outbox for delivery recovery.
+- `mautic:ses:bulk` commands to install, inspect, retry, reconcile statistics and prune the outbox. SNS delivery events update recorded recipients; ambiguous outcomes are never retried automatically.
+- Outbox entities and the `Version_1_0_42` migration. The upstream merge bumps the plugin to 1.0.46; existing installations must run `mautic:ses:bulk install` before enabling bulk mode.
+
+### Changed
+- Pace raw and bulk submissions from the first request without accumulating an idle burst allowance. Bulk sends reserve each concurrent group together and complete it before reserving another; raw inline retries also charge the shared recipient rate limit.
+- Propagate nested SNS notification errors and recognize Send, Reject and Rendering Failure events.
+- Require `aws/aws-sdk-php:^3.325.1` for SES inline template content and replacement headers.
 
 ## [1.0.46] - 2026-11-15
 ### Fixed

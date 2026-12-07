@@ -81,6 +81,20 @@ final class SnsWebhookAuthenticatorTest extends TestCase
         self::assertSame('SNS signature validation failed: SNS payload is missing Signature.', $subject->getLastFailureReason());
     }
 
+    public function testCertificateCacheKeepsAuthenticationWorkingWhenNetworkFails(): void
+    {
+        $key = openssl_pkey_new(['private_key_bits' => 2048]);
+        $publicKey = openssl_pkey_get_details($key)['key'];
+        $payload = $this->signedPayload($key, new MessageValidator(static fn (): string => $publicKey));
+        $client = new \Symfony\Component\HttpClient\MockHttpClient([
+            new \Symfony\Component\HttpClient\Response\MockResponse($publicKey),
+            new \Symfony\Component\HttpClient\Response\MockResponse('', ['http_code' => 503]),
+        ]);
+        $subject = new SnsWebhookAuthenticator($client, new \Symfony\Component\Cache\Adapter\ArrayAdapter());
+        self::assertTrue($subject->authenticate($payload, [self::TOPIC]));
+        self::assertTrue($subject->authenticate($payload, [self::TOPIC]));
+    }
+
     /** @return array<string, string> */
     private function signedPayload(\OpenSSLAsymmetricKey $key, MessageValidator $validator): array
     {
