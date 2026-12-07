@@ -22,6 +22,7 @@ use Mautic\LeadBundle\Model\DoNotContact as DncModel;
 use Mautic\LeadBundle\Model\LeadModel;
 use MauticPlugin\AmazonSesBundle\Helper\MauticEmailId;
 use MauticPlugin\AmazonSesBundle\Helper\SnsWebhookAuthenticator;
+use MauticPlugin\AmazonSesBundle\Helper\SnsCertificateUnavailable;
 use MauticPlugin\AmazonSesBundle\Mailer\Bulk\DeliveryStore;
 use MauticPlugin\AmazonSesBundle\Mailer\Transport\AmazonSesTransport;
 use Psr\Log\LoggerInterface;
@@ -133,7 +134,15 @@ class CallbackSubscriber implements EventSubscriberInterface
         }
 
         $type = (string) $payload['Type'];
-        if (!$this->snsWebhookAuthenticator->authenticate($payload, $this->getAllowedSnsTopicArns($dsn))) {
+        try {
+            $authenticated = $this->snsWebhookAuthenticator->authenticate($payload, $this->getAllowedSnsTopicArns($dsn));
+        } catch (SnsCertificateUnavailable $e) {
+            $this->logger?->error('Amazon SNS signing certificate unavailable; notification will be retried.', ['exception' => $e]);
+            $event->setResponse(new Response('SNS signing certificate unavailable', Response::HTTP_SERVICE_UNAVAILABLE));
+
+            return;
+        }
+        if (!$authenticated) {
             $this->logger?->error('Rejected unauthenticated Amazon SNS webhook.', [
                 'reason'            => $this->snsWebhookAuthenticator->getLastFailureReason(),
                 'type'              => $payload['Type'] ?? null,

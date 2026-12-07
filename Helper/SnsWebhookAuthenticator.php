@@ -7,6 +7,10 @@ namespace MauticPlugin\AmazonSesBundle\Helper;
 use Aws\Sns\Message;
 use Aws\Sns\MessageValidator;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Symfony\Component\HttpClient\HttpClient;
+use Symfony\Contracts\Cache\CacheInterface;
+use Symfony\Contracts\Cache\ItemInterface;
+use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
 
 final class SnsWebhookAuthenticator
 {
@@ -27,7 +31,7 @@ final class SnsWebhookAuthenticator
 
     private ?string $lastFailureReason = null;
 
-    public function __construct(private ?HttpClientInterface $client = null)
+    public function __construct(private ?HttpClientInterface $client = null, private ?CacheInterface $cache = null)
     {
     }
 
@@ -79,6 +83,8 @@ final class SnsWebhookAuthenticator
             $this->validateSignature($payload);
 
             return true;
+        } catch (SnsCertificateUnavailable $e) {
+            throw $e;
         } catch (\Throwable $e) {
             return $this->fail(sprintf(
                 'SNS signature validation failed: %s',
@@ -147,24 +153,32 @@ final class SnsWebhookAuthenticator
 
     private function fetchCertificate(string $certificateUrl): string
     {
-        if (null === $this->client) {
-            $certificate = @file_get_contents($certificateUrl);
-
-            if (false === $certificate) {
-                throw new \RuntimeException(sprintf('Unable to retrieve SNS signing certificate from "%s".', $certificateUrl));
+        $download = function () use ($certificateUrl): string {
+            try {
+                $certificate = ($this->client ??= HttpClient::create())->request('GET', $certificateUrl, [
+                    'timeout' => 5,
+                    'max_duration' => 5,
+                    'max_redirects' => 0,
+                ])->getContent();
+            } catch (ExceptionInterface $e) {
+                throw new SnsCertificateUnavailable('Unable to retrieve SNS signing certificate.', 0, $e);
+            }
+            if (false === @openssl_pkey_get_public($certificate)) {
+                throw new SnsCertificateUnavailable('SNS signing certificate contains no public key.');
             }
 
             return $certificate;
+        };
+
+        if (null === $this->cache) {
+            return $download();
         }
 
-        $response = $this->client->request('GET', $certificateUrl, ['timeout' => 5]);
-        $statusCode = $response->getStatusCode();
+        return $this->cache->get('amazon_ses_sns_certificate.'.hash('sha256', $certificateUrl), static function (ItemInterface $item) use ($download): string {
+            $item->expiresAfter(3600);
 
-        if (200 !== $statusCode) {
-            throw new \RuntimeException(sprintf('Unable to retrieve SNS signing certificate, HTTP %d.', $statusCode));
-        }
-
-        return $response->getContent(false);
+            return $download();
+        });
     }
 
     /** @param array<string, mixed> $payload */
