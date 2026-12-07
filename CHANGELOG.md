@@ -8,12 +8,44 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Added
 - Opt-in `bulk=auto` sending with shared SES templates, per-recipient raw fallback, configurable batch size and concurrency, and a durable outbox for delivery recovery.
 - `mautic:ses:bulk` commands to install, inspect, retry, reconcile statistics and prune the outbox. SNS delivery events update recorded recipients; ambiguous outcomes are never retried automatically.
-- Outbox entities and the `Version_1_0_42` migration. The plugin remains at 1.0.41; existing installations must run `mautic:ses:bulk install` before enabling bulk mode.
+- Outbox entities and the `Version_1_0_42` migration. The upstream merge bumps the plugin to 1.0.46; existing installations must run `mautic:ses:bulk install` before enabling bulk mode.
 
 ### Changed
 - Pace raw and bulk submissions from the first request without accumulating an idle burst allowance. Bulk sends reserve each concurrent group together and complete it before reserving another; raw inline retries also charge the shared recipient rate limit.
 - Propagate nested SNS notification errors and recognize Send, Reject and Rendering Failure events.
 - Require `aws/aws-sdk-php:^3.325.1` for SES inline template content and replacement headers.
+
+## [1.0.46] - 2026-11-15
+### Fixed
+- Fixed SES recipient rejection handling so complete batch failures are retried while partial failures do not resend accepted recipients.
+- Added the missing default for the Amazon SNS topic ARN System Setting so opening Mautic's configuration does not trigger an undefined array key warning.
+- Fixed SES rejecting recipients with a long display name or a backslash in it, which Mautic counted as sent.
+- Fixed no-metadata SES sends losing payload headers such as `ConfigurationSetName` and `ReplyToAddresses` after `addSesHeaders()` prepared them.
+
+## [1.0.45] - 2026-10-30
+### Added
+- Added protected Amazon SES transport extension points for creating the transport and accessing the current message and envelope.
+- Added PHPUnit 10 data provider attribute support for the Amazon SES transport factory password provider while keeping the PHPUnit 9 data provider annotation.
+
+### Fixed
+- Fixed stalled SES requests from blocking Messenger workers indefinitely by configuring explicit HTTP timeouts on the AWS SES client, with `connect_timeout` and `timeout` DSN options for overrides.
+
+## [1.0.44] - 2026-10-25
+### Fixed
+- Fixed PHPUnit 10 data provider deprecation by making the Amazon SES transport factory password data provider static.
+
+## [1.0.43] - 2026-10-19
+### Fixed
+- Fixed contactfield tokens in email `From address` and `From name` for SES sends by resolving tokenized values per recipient before building the Symfony address.
+- Prevented Mautic's segment email batch preparation from failing on a raw tokenized `From address` before the SES transport can resolve it per recipient.
+- Improved segment email token resolution by reading contactfield values from the contact row when queued metadata does not contain hydrated custom fields, and keep the `Sender` header in sync with a resolved tokenized `From`.
+- Kept existing fixed `From` behaviour unchanged and fall back to an already valid sender when a contactfield token is empty or unresolved.
+
+## [1.0.42] - 2026-10-12
+### Fixed
+- Fixed `CallbackSubscriber` construction for both legacy translator/logger and authenticator-first generated service container argument orders, preventing SNS callbacks from failing with a `TypeError` before subscription confirmation can be processed.
+- Fixed SNS authentication diagnostics by logging the concrete failure reason for `403` callback rejections at production-visible error level and fetching signing certificates through Symfony's HTTP client instead of relying on PHP stream defaults.
+- Fixed SNS callback authentication when the optional `aws/aws-php-sns-message-validator` package is not installed in a copied plugin deployment by verifying SNS signatures natively with OpenSSL.
 
 ## [1.0.41] - 2026-09-25
 - `CallbackSubscriber` now unescapes Mautic's `%%` in `mailer_dsn` before parsing it, so an `sns_topic_arn` DSN option saved through the Email settings UI (stored as `arn%%3Aaws%%3A...`) matches the SNS `TopicArn` instead of decoding to `arn%:aws%:...` and rejecting every callback with 403.

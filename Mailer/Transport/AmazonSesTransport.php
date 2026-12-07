@@ -29,7 +29,9 @@ use Symfony\Component\Mailer\SentMessage;
 use Symfony\Component\Mailer\Transport\AbstractTransport;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
+use Symfony\Component\Mime\Header\MailboxListHeader;
 use Mautic\EmailBundle\Entity\Email as MauticEmailEntity;
+use Mautic\LeadBundle\Entity\Lead;
 use Doctrine\ORM\EntityManagerInterface;
 use Mautic\CoreBundle\Helper\PathsHelper;
 use Symfony\Component\Mailer\Envelope;
@@ -91,6 +93,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
        'CC',
        'BCC',
     ];
+
+    private const SES_MAX_ADDRESS_LENGTH = 320;
 
     private $enableTemplate;
     private $entityManager;
@@ -200,6 +204,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
             }
 
             $failures = [];
+            $attempted = 0;
 
             // Handle attachment or non-template emails
             if ($email->getAttachments() || !$this->enableTemplate) {
@@ -210,6 +215,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                 foreach ($this->convertMessageToRawPayload() as $payload) {
                     $commands[] = $this->client->getCommand('sendEmail', $payload);
                 }
+                $attempted = count($commands);
 
                 // Send in micro-batches with shared token bucket for cross-worker rate limiting.
                 // Lock held only ~30µs (file read/write), NOT during API call.
@@ -231,7 +237,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                         'concurrency' => count($batchCommands),
                         'fulfilled' => function (Result $result, $iteratorId) {
                         },
-                        'rejected' => function (AwsException $reason, $iteratorId) use ($batchCommands, &$batchFailures) {
+                        'rejected' => function (\Throwable $reason, $iteratorId) use ($batchCommands, &$batchFailures) {
                             $batchFailures[] = $batchCommands[$iteratorId];
                             $data = $batchCommands[$iteratorId]->toArray();
                             $this->logger->error('Rejected: message to '.implode(',', $data['Destination']['ToAddresses']));
@@ -261,13 +267,13 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                                 'concurrency' => count($retryCommands),
                                 'fulfilled' => function (Result $result, $iteratorId) {
                                 },
-                                'rejected' => function (AwsException $reason, $iteratorId) use ($retryCommands, &$batchFailures) {
+                                'rejected' => function (\Throwable $reason, $iteratorId) use ($retryCommands, &$batchFailures) {
                                     $batchFailures[] = $retryCommands[$iteratorId];
                                     $data = $retryCommands[$iteratorId]->toArray();
                                     $this->logger->error(sprintf(
                                         'Retry rejected: %s — %s',
                                         $data['Destination']['ToAddresses'][0],
-                                        $reason->getAwsErrorMessage() ?: $reason->getMessage()
+                                        ($reason instanceof AwsException ? $reason->getAwsErrorMessage() : null) ?: $reason->getMessage()
                                     ));
                                 },
                             ]);
@@ -297,7 +303,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                 }
             }
 
-            $this->processFailures($failures);
+            $this->processFailures($failures, $attempted);
         } catch (SesException $exception) {
             $message = $exception->getAwsErrorMessage() ?: $exception->getMessage();
             $code = $exception->getStatusCode() ?: $exception->getCode();
@@ -481,6 +487,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         $tokens = $data['tokens'] ?? [];
         ksort($tokens);
         MailHelper::searchReplaceTokens(array_keys($tokens), $tokens, $headers);
+        $this->updateEmailFields($headers, $data);
+        $this->dropUnsafeDisplayNames($headers);
         $common = [];
         $this->addSesHeaders($common, $headers, $data);
         // Mautic sets Return-Path from the custom return path or a bounce address. SES uses that header of a raw message
@@ -573,13 +581,30 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         $tokens = $mailData['tokens'] ?? [];
         ksort($tokens);
         MailHelper::searchReplaceTokens(array_keys($tokens), $tokens, $sentMessage);
-        $this->updateEmailFields($sentMessage);
+        $this->updateEmailFields($sentMessage, $mailData);
+        $this->dropUnsafeDisplayNames($sentMessage);
         $payload = [];
         $this->addSesHeaders($payload, $sentMessage, $mailData);
         $payload['Destination'] = ['ToAddresses' => $this->stringifyAddresses($sentMessage->getTo()), 'CcAddresses' => $this->stringifyAddresses($sentMessage->getCc()), 'BccAddresses' => $this->stringifyAddresses($sentMessage->getBcc())];
         $payload['Content'] = ['Raw' => ['Data' => $sentMessage->toString()]];
 
         return $payload;
+    }
+
+    /**
+     * Returns the message currently being converted into SES payloads.
+     */
+    protected function getMessage(): MauticMessage
+    {
+        return $this->message;
+    }
+
+    /**
+     * Returns the envelope for the message currently being sent.
+     */
+    protected function getEnvelope(): Envelope
+    {
+        return $this->envelope;
     }
 
     /**
@@ -597,19 +622,18 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
             $this->logger->debug('No metadata found, sending email as raw');
             // Update From Address dynamically
             $this->updateEmailFields($sentMessage);
+            $this->dropUnsafeDisplayNames($sentMessage);
 
             $this->addSesHeaders($payload, $sentMessage, []);
-            $payload = [
-                'Content' => [
-                    'Raw' => [
-                        'Data' => $sentMessage->toString(),
-                    ],
+            $payload['Content'] = [
+                'Raw' => [
+                    'Data' => $sentMessage->toString(),
                 ],
-                'Destination' => [
-                    'ToAddresses'  => $this->stringifyAddresses($sentMessage->getTo()),
-                    'CcAddresses'  => $this->stringifyAddresses($sentMessage->getCc()),
-                    'BccAddresses' => $this->stringifyAddresses($sentMessage->getBcc()),
-                ],
+            ];
+            $payload['Destination'] = [
+                'ToAddresses'  => $this->stringifyAddresses($sentMessage->getTo()),
+                'CcAddresses'  => $this->stringifyAddresses($sentMessage->getCc()),
+                'BccAddresses' => $this->stringifyAddresses($sentMessage->getBcc()),
             ];
             yield $payload;
             $payload = [];
@@ -633,7 +657,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                 MailHelper::searchReplaceTokens($mauticTokens, $sortedTokens, $sentMessage);
 
                 // Update From Address dynamically
-                $this->updateEmailFields($sentMessage);
+                $this->updateEmailFields($sentMessage, $mailData);
+                $this->dropUnsafeDisplayNames($sentMessage);
                 $this->addSesHeaders($payload, $sentMessage, $mailData);
                 $payload['Destination'] = [
                     'ToAddresses'  => $this->stringifyAddresses($sentMessage->getTo()),
@@ -649,6 +674,55 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                 $payload = [];
             }
         }
+    }
+
+    /**
+     * Removes the display names SES would reject from the To, Cc and Bcc recipients.
+     *
+     * @param MauticMessage $message the message to be sent
+     *
+     * @return void
+     */
+    private function dropUnsafeDisplayNames(MauticMessage $message): void
+    {
+        $safe = fn (array $addresses): array => array_map($this->sesSafeAddress(...), $addresses);
+
+        if ($message->getTo() !== ($to = $safe($message->getTo()))) {
+            $message->to(...$to);
+        }
+
+        if ($message->getCc() !== ($cc = $safe($message->getCc()))) {
+            $message->cc(...$cc);
+        }
+
+        if ($message->getBcc() !== ($bcc = $safe($message->getBcc()))) {
+            $message->bcc(...$bcc);
+        }
+    }
+
+    /**
+     * Returns the address without its display name when SES would reject it.
+     *
+     * @param Address $address the recipient address
+     *
+     * @return Address the address SES accepts
+     */
+    private function sesSafeAddress(Address $address): Address
+    {
+        $name = $address->getName();
+
+        if ('' === $name) {
+            return $address;
+        }
+
+        if (str_contains($name, '\\')
+            || strlen($address->toString()) > self::SES_MAX_ADDRESS_LENGTH
+            || strlen((new MailboxListHeader('To', [$address]))->getBodyAsString()) > self::SES_MAX_ADDRESS_LENGTH
+        ) {
+            return new Address($address->getAddress());
+        }
+
+        return $address;
     }
 
     /**
@@ -712,19 +786,27 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
     /**
      * @param array<string|int, mixed> $failures
      */
-    private function processFailures(array $failures): void
+    private function processFailures(array $failures, int $attempted = 0): void
     {
         if (empty($failures)) {
             return;
         }
 
-        // Log failures but do NOT throw. Throwing causes Symfony Messenger to retry
-        // the ENTIRE message with ALL recipients (metadata modifications are lost during
-        // re-serialization), resulting in duplicate sends. Failed recipients were already
-        // retried inline in doSend() with exponential backoff.
+        // A total failure cannot duplicate a successful delivery, so surface it
+        // to Messenger for retry instead of silently losing the whole batch.
+        if ($attempted > 0 && count($failures) >= $attempted) {
+            throw new TransportException(sprintf(
+                'SES rejected all %d recipients of this batch after inline retry.',
+                count($failures)
+            ));
+        }
+
+        // Partial failure must not retry the complete envelope because that would
+        // resend every recipient that SES already accepted.
         $this->logger->error(sprintf(
-            '%d recipients failed after inline retry: %s',
+            '%d of %d recipients failed after inline retry: %s',
             count($failures),
+            $attempted,
             implode(', ', $failures)
         ));
     }
@@ -838,14 +920,18 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
      * @return void
      * @throws \Exception
      */
-    private function updateEmailFields(MauticMessage $email): void
+    private function updateEmailFields(MauticMessage $email, array $mailData = []): void
     {
         $emailId = $this->getEmailIdFromMetadata($email->getMetadata());
+        if ($emailId === null && isset($mailData['emailId'])) {
+            $emailId = (int) $mailData['emailId'];
+        }
+
         if ($emailId !== null) {
             $emailEntity = $this->entityManager->getRepository(MauticEmailEntity::class)->find($emailId);
             if ($emailEntity) {
                 // Update From Address and Name
-                $email = $this->setFrom($email, $emailEntity);
+                $email = $this->setFrom($email, $emailEntity, $mailData);
 
                 // Add Custom Headers, checking for duplicates
                 $customHeaders = $emailEntity->getHeaders();
@@ -861,7 +947,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         }
     }
 
-    private function setFrom(MauticMessage $email, \Mautic\EmailBundle\Entity\Email $emailEntity): MauticMessage
+    private function setFrom(MauticMessage $email, \Mautic\EmailBundle\Entity\Email $emailEntity, array $mailData = []): MauticMessage
     {
         // The envelope sender is the Return-Path whenever Mautic sets one (mailer_return_path or a bounce address), so
         // bulk=auto keeps the From address Mautic resolved. bulk=off keeps the envelope sender of 1.0.41.
@@ -869,18 +955,177 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         $default ??= $this->envelope->getSender();
         $entityEmailFrom = $default->getAddress();
         $entityNameFrom = $default->getName();
+        $fallbackFrom = $this->getFallbackFrom($email);
+        $isFromAddressTokenized = false;
+        $isFromNameTokenized = false;
         if (!empty($emailEntity->getFromAddress())) {
-            $entityEmailFrom = $emailEntity->getFromAddress();
+            $fromAddress = (string) $emailEntity->getFromAddress();
+            $isFromAddressTokenized = $this->isContactFieldTokenized($fromAddress);
+            $entityEmailFrom = $this->resolveContactFieldTokens($fromAddress, $mailData);
+            if ($this->isContactFieldTokenized($entityEmailFrom)) {
+                $entityEmailFrom = $fallbackFrom->getAddress();
+            }
         }
 
         if (!empty($emailEntity->getFromName())) {
-            $entityNameFrom = $emailEntity->getFromName();
+            $fromName = (string) $emailEntity->getFromName();
+            $isFromNameTokenized = $this->isContactFieldTokenized($fromName);
+            $entityNameFrom = $this->resolveContactFieldTokens($fromName, $mailData);
+            if ($this->isContactFieldTokenized($entityNameFrom)) {
+                $entityNameFrom = $fallbackFrom->getName();
+            }
         }
 
-        $email->from(new Address($entityEmailFrom, $entityNameFrom));
+        try {
+            $from = new Address($entityEmailFrom, $entityNameFrom);
+            $email->from($from);
+            if ($isFromAddressTokenized || $isFromNameTokenized) {
+                $email->sender($from);
+            }
+        } catch (\Exception $exception) {
+            if (!$isFromAddressTokenized) {
+                throw $exception;
+            }
+
+            $from = new Address($fallbackFrom->getAddress(), $fallbackFrom->getName());
+            $email->from($from);
+            $email->sender($from);
+        }
 
         return $email;
 
+    }
+
+    private function getFallbackFrom(MauticMessage $email): Address
+    {
+        try {
+            $from = $email->getFrom();
+        } catch (\Exception) {
+            return $this->envelope->getSender();
+        }
+
+        if (!empty($from) && !$this->isContactFieldTokenized($from[0]->getAddress())) {
+            return $from[0];
+        }
+
+        return $this->envelope->getSender();
+    }
+
+    private function resolveContactFieldTokens(string $value, array $mailData): string
+    {
+        if (!$this->isContactFieldTokenized($value)) {
+            return $value;
+        }
+
+        $tokens = $mailData['tokens'] ?? [];
+
+        return preg_replace_callback('/{contactfield=(.*?)}/', function (array $matches) use ($tokens, $mailData): string {
+            if (!empty($tokens[$matches[0]])) {
+                return (string) $tokens[$matches[0]];
+            }
+
+            $contactValue = $this->getContactFieldValue($matches[1], $mailData);
+
+            return $contactValue !== null && $contactValue !== '' ? (string) $contactValue : $matches[0];
+        }, $value) ?? $value;
+    }
+
+    private function getContactFieldValue(string $field, array $mailData): mixed
+    {
+        foreach (['lead', 'contact', 'contactFields', 'fields', 'leadFields', 'data'] as $key) {
+            if (isset($mailData[$key]) && is_array($mailData[$key])) {
+                $value = $this->getNestedContactFieldValue($field, $mailData[$key]);
+                if ($value !== null) {
+                    return $value;
+                }
+            }
+        }
+
+        if (array_key_exists($field, $mailData) && !is_array($mailData[$field]) && !is_object($mailData[$field])) {
+            return $mailData[$field];
+        }
+
+        foreach ($mailData as $key => $value) {
+            if ($key === 'tokens' || !is_array($value)) {
+                continue;
+            }
+
+            $nestedValue = $this->getNestedContactFieldValue($field, $value);
+            if ($nestedValue !== null) {
+                return $nestedValue;
+            }
+        }
+
+        return $this->getLeadFieldValue($field, $mailData);
+    }
+
+    private function getLeadFieldValue(string $field, array $mailData): mixed
+    {
+        if (empty($mailData['leadId'])) {
+            return null;
+        }
+
+        $leadId = (int) $mailData['leadId'];
+        $lead = $this->entityManager->getRepository(Lead::class)->find((int) $mailData['leadId']);
+
+        if ($lead instanceof Lead) {
+            $value = $lead->getFieldValue($field);
+            if ($value !== null && $value !== '') {
+                return $value;
+            }
+        }
+
+        return $this->getLeadFieldValueFromDatabase($field, $leadId);
+    }
+
+    private function getLeadFieldValueFromDatabase(string $field, int $leadId): mixed
+    {
+        if (!preg_match('/^[A-Za-z0-9_]+$/', $field)) {
+            return null;
+        }
+
+        try {
+            $connection = $this->entityManager->getConnection();
+            $table = $this->entityManager->getClassMetadata(Lead::class)->getTableName();
+
+            $value = $connection->fetchOne(
+                sprintf(
+                    'SELECT %s FROM %s WHERE id = :leadId',
+                    $connection->quoteIdentifier($field),
+                    $connection->quoteIdentifier($table)
+                ),
+                ['leadId' => $leadId]
+            );
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return false !== $value ? $value : null;
+    }
+
+    private function getNestedContactFieldValue(string $field, array $data): mixed
+    {
+        if (array_key_exists($field, $data) && !is_array($data[$field]) && !is_object($data[$field])) {
+            return $data[$field];
+        }
+
+        foreach ($data as $value) {
+            if (!is_array($value)) {
+                continue;
+            }
+
+            $nestedValue = $this->getNestedContactFieldValue($field, $value);
+            if ($nestedValue !== null) {
+                return $nestedValue;
+            }
+        }
+
+        return null;
+    }
+
+    private function isContactFieldTokenized(string $value): bool
+    {
+        return (bool) preg_match('/{contactfield=(.*?)}/', $value);
     }
 
     private function setReplyTo(MauticMessage $sentMessage): array

@@ -461,6 +461,37 @@ class AmazonSesTransportBulkTest extends TestCase
         ];
     }
 
+    public function testBulkSenderTokensResolveSeparatelyForEachRecipient(): void
+    {
+        $entity = (new \Mautic\EmailBundle\Entity\Email())
+            ->setFromAddress('{contactfield=sender}')
+            ->setFromName('{contactfield=sender_name}');
+        $message = $this->message(
+            ['{contactfield=sender}' => 'second@example.test', '{contactfield=sender_name}' => 'Second'],
+            ['{contactfield=sender}' => 'first@example.test', '{contactfield=sender_name}' => 'First'],
+        );
+        $this->transport(entity: $entity)->send($message);
+
+        self::assertSame(['SendBulkEmail', 'SendBulkEmail'], array_column($this->calls, 0));
+        self::assertSame([(new Address('first@example.test', 'First'))->toString(), (new Address('second@example.test', 'Second'))->toString()], array_column(array_column($this->calls, 1), 'FromEmailAddress'));
+        self::assertSame([['bulk', 'accepted', '', 2]], $this->recipients());
+    }
+
+    public function testUnsafeDisplayNamesAreRemovedFromBulkAndRawFallbackRecipients(): void
+    {
+        $message = $this->message(['{unsubscribe_url}' => str_repeat('x', 900)]);
+        foreach ($message->getMetadata() as $recipient => $data) {
+            $data['name'] = 'Unsafe\\Name';
+            $message->addMetadata($recipient, $data);
+        }
+        $this->transport()->send($message);
+
+        self::assertSame(['SendBulkEmail', 'SendEmail'], array_column($this->calls, 0));
+        self::assertSame([self::A], $this->calls[0][1]['BulkEmailEntries'][0]['Destination']['ToAddresses']);
+        self::assertSame([self::B], $this->calls[1][1]['Destination']['ToAddresses']);
+        self::assertStringNotContainsString('Unsafe', $this->calls[1][1]['Content']['Raw']['Data']);
+    }
+
     private function transport(array $settings = [], bool $bulkServices = true, ?LoggerInterface $logger = null, ?\Mautic\EmailBundle\Entity\Email $entity = null): AmazonSesTransport
     {
         $paths = $this->createMock(PathsHelper::class);
