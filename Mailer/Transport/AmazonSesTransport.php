@@ -31,6 +31,7 @@ use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
 use Symfony\Component\Mime\Header\MailboxListHeader;
 use Mautic\EmailBundle\Entity\Email as MauticEmailEntity;
+use Mautic\EmailBundle\Entity\Stat;
 use Mautic\LeadBundle\Entity\Lead;
 use Doctrine\ORM\EntityManagerInterface;
 use Mautic\CoreBundle\Helper\PathsHelper;
@@ -485,6 +486,85 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
             $attempted,
             implode(', ', $failures)
         ));
+
+        // Mautic 7.3 writes email_stats.date_handover from SentMessageEvent for
+        // every tracking hash still on this message. SES can accept part of a
+        // batch and reject the rest, so the rejected recipients have to be
+        // removed first or they would be marked handed over as well.
+        // Stat::getDateHandover() arrives with that column. This plugin also
+        // supports Mautic 5, 6 and 7.0–7.2, which do not have the column, so
+        // the metadata is left as it is there.
+        if ($this->mauticStampsDateHandover()) {
+            $this->dropRejectedRecipientMetadata($failures);
+        }
+    }
+
+    /**
+     * Tells whether this Mautic stamps email_stats.date_handover.
+     * The column and Stat::getDateHandover() exist from Mautic 7.3.
+     */
+    protected function mauticStampsDateHandover(): bool
+    {
+        return method_exists(Stat::class, 'getDateHandover');
+    }
+
+    /**
+     * @param array<string|int, mixed> $failures
+     */
+    private function dropRejectedRecipientMetadata(array $failures): void
+    {
+        if (!isset($this->message)) {
+            return;
+        }
+
+        $failed = [];
+        foreach ($failures as $failure) {
+            if (!is_string($failure) || '' === $failure) {
+                continue;
+            }
+            $failed[strtolower($this->emailFromAddress($failure))] = true;
+        }
+
+        $metadata = $this->message->getMetadata();
+        $kept = [];
+        foreach ($metadata as $recipient => $mailData) {
+            if (!isset($failed[strtolower((string) $recipient)]) && is_array($mailData)) {
+                $kept[$recipient] = $mailData;
+            }
+        }
+
+        if (count($kept) === count($metadata)) {
+            return;
+        }
+
+        $rejectedHashes = [];
+        foreach ($metadata as $recipient => $mailData) {
+            if (!is_array($mailData) || !isset($failed[strtolower((string) $recipient)])) {
+                continue;
+            }
+            if (!empty($mailData['hashId']) && is_string($mailData['hashId'])) {
+                $rejectedHashes[$mailData['hashId']] = true;
+            }
+        }
+
+        $this->message->clearMetadata();
+        foreach ($kept as $recipient => $mailData) {
+            $this->message->addMetadata((string) $recipient, $mailData);
+        }
+
+        $leadHash = $this->message->getLeadIdHash();
+        if (is_string($leadHash) && isset($rejectedHashes[$leadHash])) {
+            $this->message->updateLeadIdHash(null);
+        }
+    }
+
+    private function emailFromAddress(string $address): string
+    {
+        if (preg_match('/<([^>]+)>/', $address, $matches)) {
+            return trim($matches[1]);
+        }
+
+        return trim($address);
     }
 
     /**

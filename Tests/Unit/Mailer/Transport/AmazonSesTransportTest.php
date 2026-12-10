@@ -95,6 +95,31 @@ class AmazonSesTransportTest extends TestCase
         ], $logger->records);
     }
 
+    public function testPartialFailureKeepsRejectedMetadataWhenMauticHasNoDateHandover(): void
+    {
+        $message = $this->messageWithAcceptedAndRejectedRecipient();
+        $transport = $this->createTransportStampingDateHandover(false);
+        (new \ReflectionProperty(AmazonSesTransport::class, 'message'))->setValue($transport, $message);
+
+        $this->invokeProcessFailures($transport, ['"Ana" <failed@example.com>'], 2);
+
+        $this->assertSame(['accepted@example.com', 'failed@example.com'], array_keys($message->getMetadata()));
+        $this->assertSame('hash-failed', $message->getLeadIdHash());
+    }
+
+    public function testPartialFailureDropsRejectedMetadataWhenMauticStampsDateHandover(): void
+    {
+        $message = $this->messageWithAcceptedAndRejectedRecipient();
+        $transport = $this->createTransportStampingDateHandover(true);
+        (new \ReflectionProperty(AmazonSesTransport::class, 'message'))->setValue($transport, $message);
+
+        $this->invokeProcessFailures($transport, ['"Ana" <failed@example.com>'], 2);
+
+        $this->assertSame(['accepted@example.com'], array_keys($message->getMetadata()));
+        $this->assertSame('hash-accepted', $message->getMetadata()['accepted@example.com']['hashId']);
+        $this->assertNull($message->getLeadIdHash());
+    }
+
     public function testSetFromResolvesContactFieldTokens(): void
     {
         $transport = $this->createTransportWithEnvelope();
@@ -450,6 +475,41 @@ class AmazonSesTransportTest extends TestCase
         $reflection->getProperty('logger')->setValue($transport, $logger);
 
         return $transport;
+    }
+
+    /**
+     * Builds a transport whose date_handover check is fixed, so both Mautic versions can be tested here.
+     */
+    private function createTransportStampingDateHandover(bool $stampsDateHandover): AmazonSesTransport
+    {
+        $transport = new class extends AmazonSesTransport {
+            public bool $stampsDateHandover = false;
+
+            public function __construct()
+            {
+            }
+
+            protected function mauticStampsDateHandover(): bool
+            {
+                return $this->stampsDateHandover;
+            }
+        };
+        $transport->stampsDateHandover = $stampsDateHandover;
+        (new \ReflectionProperty(AmazonSesTransport::class, 'logger'))->setValue($transport, new NullLogger());
+
+        return $transport;
+    }
+
+    private function messageWithAcceptedAndRejectedRecipient(): MauticMessage
+    {
+        $message = (new MauticMessage())
+            ->from('sender@example.com')
+            ->to('accepted@example.com');
+        $message->addMetadata('accepted@example.com', ['name' => '', 'hashId' => 'hash-accepted', 'tokens' => []]);
+        $message->addMetadata('failed@example.com', ['name' => 'Ana', 'hashId' => 'hash-failed', 'tokens' => []]);
+        $message->updateLeadIdHash('hash-failed');
+
+        return $message;
     }
 
     /**
