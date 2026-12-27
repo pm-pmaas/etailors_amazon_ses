@@ -6,6 +6,19 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [1.0.47] - 2026-12-27
+### Added
+- Added the `inline_retries` and `sdk_max_attempts` DSN options to configure SES retries.
+
+### Changed
+- Only transient SES errors (no answer, HTTP 5xx, throttling) are retried inline; permanent errors such as `MessageRejected` fail at once.
+- A failed send now keeps the original SES error as the previous exception of the `TransportException` and describes it in the message.
+- The send quota is no longer fetched when the `ratelimit` DSN option is set, and a failed fetch now logs what to check ([#176](https://github.com/pm-pmaas/etailors_amazon_ses/issues/176)).
+
+### Fixed
+- Fixed recipients rejected by SES in a partially failed batch being marked with `date_handover` on Mautic versions that record it.
+- Fixed the IAM policy example in the README: the send quota fetch needs `ses:GetAccount`, not `ses:GetSendQuota` ([#176](https://github.com/pm-pmaas/etailors_amazon_ses/issues/176)).
+
 ## [1.0.46] - 2026-11-15
 ### Fixed
 - Fixed SES recipient rejection handling so complete batch failures are retried while partial failures do not resend accepted recipients.
