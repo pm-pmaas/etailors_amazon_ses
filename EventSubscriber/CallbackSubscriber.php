@@ -22,6 +22,8 @@ use Mautic\LeadBundle\Model\DoNotContact as DncModel;
 use Mautic\LeadBundle\Model\LeadModel;
 use MauticPlugin\AmazonSesBundle\Helper\MauticEmailId;
 use MauticPlugin\AmazonSesBundle\Helper\SnsWebhookAuthenticator;
+use MauticPlugin\AmazonSesBundle\Helper\SnsCertificateUnavailable;
+use MauticPlugin\AmazonSesBundle\Mailer\Bulk\DeliveryStore;
 use MauticPlugin\AmazonSesBundle\Mailer\Transport\AmazonSesTransport;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
@@ -50,6 +52,7 @@ class CallbackSubscriber implements EventSubscriberInterface
         TranslatorInterface|SnsWebhookAuthenticator $translator,
         LoggerInterface|TranslatorInterface|null $logger = null,
         SnsWebhookAuthenticator|LoggerInterface|null $snsWebhookAuthenticator = null,
+        private ?DeliveryStore $deliveryStore = null,
     ) {
         if ($translator instanceof SnsWebhookAuthenticator) {
             if (!$logger instanceof TranslatorInterface) {
@@ -131,7 +134,15 @@ class CallbackSubscriber implements EventSubscriberInterface
         }
 
         $type = (string) $payload['Type'];
-        if (!$this->snsWebhookAuthenticator->authenticate($payload, $this->getAllowedSnsTopicArns($dsn))) {
+        try {
+            $authenticated = $this->snsWebhookAuthenticator->authenticate($payload, $this->getAllowedSnsTopicArns($dsn));
+        } catch (SnsCertificateUnavailable $e) {
+            $this->logger?->error('Amazon SNS signing certificate unavailable; notification will be retried.', ['exception' => $e]);
+            $event->setResponse(new Response('SNS signing certificate unavailable', Response::HTTP_SERVICE_UNAVAILABLE));
+
+            return;
+        }
+        if (!$authenticated) {
             $this->logger?->error('Rejected unauthenticated Amazon SNS webhook.', [
                 'reason'            => $this->snsWebhookAuthenticator->getLastFailureReason(),
                 'type'              => $payload['Type'] ?? null,
@@ -218,6 +229,8 @@ class CallbackSubscriber implements EventSubscriberInterface
     {
         $this->logger?->debug('Start processJsonPayload:');
 
+        $this->deliveryStore?->recordEvent($payload, (string) $type);
+
         $typeFound = false;
         $hasError  = false;
         $message   = 'PROCESSED';
@@ -267,7 +280,9 @@ class CallbackSubscriber implements EventSubscriberInterface
                 try {
                     $message = json_decode($payload['Message'], true, 512, JSON_THROW_ON_ERROR);
                     $innerType = $message['notificationType'] ?? $message['eventType'] ?? 'unknown';
-                    $this->processJsonPayload($message, $innerType);
+                    $innerResult = $this->processJsonPayload($message, $innerType);
+                    $hasError = $innerResult['hasError'];
+                    $message = $innerResult['message'];
                 } catch (\Exception $e) {
                     $this->logger->error('AmazonCallback: Invalid Notification JSON Payload');
                     $hasError = true;
@@ -277,6 +292,9 @@ class CallbackSubscriber implements EventSubscriberInterface
                 break;
 
             case 'Delivery':
+            case 'Send':
+            case 'Rendering Failure':
+            case 'Reject':
                 // Nothing more to do here.
                 $typeFound = true;
 

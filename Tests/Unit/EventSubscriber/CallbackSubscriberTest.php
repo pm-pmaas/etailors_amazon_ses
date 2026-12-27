@@ -154,6 +154,17 @@ class CallbackSubscriberTest extends TestCase
         $this->assertSame(Response::HTTP_OK, $event->getResponse()?->getStatusCode());
     }
 
+    public function testCertificateDownloadFailureReturnsRetryableResponse(): void
+    {
+        $client = new \Symfony\Component\HttpClient\MockHttpClient([
+            new \Symfony\Component\HttpClient\Response\MockResponse('', ['http_code' => 503]),
+        ]);
+        $subscriber = $this->createSubscriber(httpClient: $client);
+        $event = $this->createWebhookEvent($this->createSignedSnsNotificationPayload());
+        $subscriber->processCallbackRequest($event);
+        self::assertSame(503, $event->getResponse()?->getStatusCode());
+    }
+
     private function createSubscriber(
         ?ContactFinder $contactFinder = null,
         ?HttpClientInterface $httpClient = null,
