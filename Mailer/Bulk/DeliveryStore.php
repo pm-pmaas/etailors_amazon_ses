@@ -186,15 +186,30 @@ final class DeliveryStore
         $contentId = hash('sha256', serialize([$scope, $delivery['operation'], $delivery['email_id'], $delivery['common']]));
         // Recipients of one message share content: insert it once per message instead of failing once per recipient.
         if (!isset($this->contentIds[$contentId])) {
-            try {
-                $db->insert($this->contents, [
-                    'id' => $contentId, 'email_id' => $delivery['email_id'], 'scope' => $scope,
-                    'operation' => $delivery['operation'], 'payload' => json_encode($delivery['common'], JSON_THROW_ON_ERROR),
-                    'requests' => 0, 'request_bytes' => 0, 'created_at' => $now,
-                ]);
-            } catch (UniqueConstraintViolationException) {
-                // Common content is shared across recipients and workers. created_at is the last use, so prune keeps it.
-                $db->update($this->contents, ['created_at' => $now], ['id' => $contentId]);
+            $content = [
+                'id' => $contentId, 'email_id' => $delivery['email_id'], 'scope' => $scope,
+                'operation' => $delivery['operation'], 'payload' => json_encode($delivery['common'], JSON_THROW_ON_ERROR),
+                'requests' => 0, 'request_bytes' => 0, 'created_at' => $now,
+            ];
+            // Common content is shared across recipients and workers. created_at is the last use, so prune keeps it.
+            $platform = $db->getDatabasePlatform();
+            if ($platform instanceof AbstractMySQLPlatform || $platform instanceof SqlitePlatform) {
+                // One statement, so an existing row is locked exclusively at once. A failed INSERT followed by an UPDATE
+                // leaves InnoDB's shared duplicate-key lock on the row until the surrounding transaction ends; workers
+                // saving the same newsletter then deadlock on upgrading it, and with recordRequest() of a sending worker.
+                $touch = $platform instanceof SqlitePlatform
+                    ? 'ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at'
+                    : 'ON DUPLICATE KEY UPDATE created_at = VALUES(created_at)';
+                $db->executeStatement(
+                    "INSERT INTO {$this->contents} (".implode(', ', array_keys($content)).') VALUES ('.implode(', ', array_fill(0, count($content), '?')).") {$touch}",
+                    array_values($content)
+                );
+            } else {
+                try {
+                    $db->insert($this->contents, $content);
+                } catch (UniqueConstraintViolationException) {
+                    $db->update($this->contents, ['created_at' => $now], ['id' => $contentId]);
+                }
             }
             $this->contentIds[$contentId] = true;
         }

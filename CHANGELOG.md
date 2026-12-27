@@ -15,6 +15,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Propagate nested SNS notification errors and recognize Send, Reject and Rendering Failure events.
 - Require `aws/aws-sdk-php:^3.325.1` for SES inline template content and replacement headers.
 
+### Fixed
+- Fixed deadlocks between workers of one bulk send: the shared content row is now saved and refreshed by a single upsert instead of a failed insert followed by an update, which left a shared lock on the row for the rest of the message's transaction.
+
 ## [1.0.46] - 2026-11-15
 ### Fixed
 - Fixed SES recipient rejection handling so complete batch failures are retried while partial failures do not resend accepted recipients.

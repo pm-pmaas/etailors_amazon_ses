@@ -106,6 +106,27 @@ class DeliveryStoreTest extends TestCase
         self::assertSame(3, (int) $db->fetchOne('SELECT COUNT(*) FROM ses_bulk_deliveries'));
     }
 
+    /**
+     * A failed INSERT followed by an UPDATE keeps InnoDB's shared duplicate-key lock on the content row for the rest of
+     * the message's transaction, and workers saving or sending the same newsletter deadlock on it.
+     */
+    public function testExistingSharedContentIsRefreshedByTheInsertItself(): void
+    {
+        $log = self::sqlLog();
+        $em = self::manager([new Middleware($log)]);
+        $db = $em->getConnection();
+        $store = new DeliveryStore($em);
+        $store->install();
+        $store->enqueue(self::delivery('first'), 'scope');
+        $db->executeStatement('UPDATE ses_bulk_contents SET created_at = 1');
+        $log->sql = [];
+        (new DeliveryStore($em))->enqueueBatches([[self::delivery('second')]], 'scope');
+        self::assertCount(1, preg_grep('/^INSERT INTO ses_bulk_contents .* ON CONFLICT\\(id\\) DO UPDATE SET created_at = excluded\\.created_at$/', $log->sql));
+        self::assertCount(0, preg_grep('/^UPDATE ses_bulk_contents /', $log->sql));
+        self::assertSame(1, (int) $db->fetchOne('SELECT COUNT(*) FROM ses_bulk_contents WHERE created_at > 1'));
+        self::assertSame(2, (int) $db->fetchOne('SELECT COUNT(*) FROM ses_bulk_deliveries'));
+    }
+
     public function testDeliveriesAreInsertedInChunksAndAReplayLeavesThemAsTheyAre(): void
     {
         $log = self::sqlLog();
