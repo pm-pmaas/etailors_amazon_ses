@@ -51,6 +51,6 @@ return static function (ContainerConfigurator $configurator) {
         ->arg('$entityManager', service('doctrine.orm.entity_manager'))
         ->arg('$pathsHelper', service('mautic.helper.paths'))
         ->arg('$logger', service('logger'))
-        ->arg('$rateLimitDsn', '%env(default::MAUTIC_AMAZON_SES_RATE_LIMIT_DSN)%')
+        ->arg('$rateLimitDsn', '%env(default::resolve:MAUTIC_AMAZON_SES_RATE_LIMIT_DSN)%')
         ->tag('mailer.transport_factory');
 };
