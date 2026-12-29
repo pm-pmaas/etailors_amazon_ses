@@ -203,7 +203,7 @@ All workers share the send limit through a file in Mautic's cache folder. Worker
 'amazon_ses_rate_limit_dsn' => 'redis://:PASSWORD@redis.example.com:6379',
 ```
 
-The environment variable `MAUTIC_AMAZON_SES_RATE_LIMIT_DSN` works too. The address has the [format of Symfony's Redis cache](https://symfony.com/doc/current/components/cache/adapters/redis_adapter.html#configure-the-connection), and special characters in the password must be URL-encoded, such as `%40` for `@`. Give Mautic installations with different SES accounts their own Redis database.
+The environment variable `MAUTIC_AMAZON_SES_RATE_LIMIT_DSN` works too. The address has the [format of Symfony's Redis cache](https://symfony.com/doc/current/components/cache/adapters/redis_adapter.html#configure-the-connection), and special characters in the password must be URL-encoded, with each percent sign written twice, such as `%%40` for `@`, because Mautic reads `%name%` in a setting as another setting. Give Mautic installations with different SES accounts their own Redis database.
 
 While Redis cannot be reached, nothing is sent. An email worker tries again for 30 seconds, then puts the email back in the queue until Redis is back.
 
