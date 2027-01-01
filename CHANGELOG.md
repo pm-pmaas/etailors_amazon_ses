@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
 ## [Unreleased]
+### Added
+- Added the `amazon_ses_rate_limit_dsn` setting to share the send limit between email workers on several servers through Redis.
 
 ## [1.0.47] - 2026-12-27
 ### Added

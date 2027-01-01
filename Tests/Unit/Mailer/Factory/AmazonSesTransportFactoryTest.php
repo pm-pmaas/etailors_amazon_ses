@@ -12,6 +12,7 @@ use GuzzleHttp\Psr7\Response;
 use Mautic\CoreBundle\Helper\PathsHelper;
 use Mautic\EmailBundle\Model\TransportCallback;
 use MauticPlugin\AmazonSesBundle\Mailer\Factory\AmazonSesTransportFactory;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RedisTokenBucket;
 use MauticPlugin\AmazonSesBundle\Mailer\Transport\AmazonSesTransport;
 use MauticPlugin\AmazonSesBundle\Tests\Unit\Mailer\Transport\RecordingLogger;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -297,6 +298,41 @@ class AmazonSesTransportFactoryTest extends TestCase
         $this->assertStringContainsString('ses:GetAccount', $logger->records[0]['message']);
         $this->assertStringContainsString('ratelimit', $logger->records[0]['message']);
         $this->assertStringContainsString('Access denied', $logger->records[0]['message']);
+    }
+
+    /**
+     * @dataProvider provideRateLimitAddresses
+     */
+    #[DataProvider('provideRateLimitAddresses')]
+    public function testSendLimitIsKeptInRedisOnlyWithItsAddress(?string $rateLimitDsn, bool $isInRedis): void
+    {
+        $pathsHelper = $this->createMock(PathsHelper::class);
+        $pathsHelper->method('getSystemPath')->willReturn('/nonexistent-ses-cache-dir');
+        $factory = new AmazonSesTransportFactory(
+            (new \ReflectionClass(TransportCallback::class))->newInstanceWithoutConstructor(),
+            $this->createMock(EventDispatcherInterface::class),
+            $this->createMock(TranslatorInterface::class),
+            $this->createMock(EntityManagerInterface::class),
+            $pathsHelper,
+            new NullLogger(),
+            $rateLimitDsn
+        );
+        $method = new \ReflectionMethod(AmazonSesTransportFactory::class, 'createTransport');
+        $client = $factory->initAmazonClient($this->dsn(['region' => 'eu-west-1']));
+        $bucket = (new \ReflectionProperty(AmazonSesTransport::class, 'redisTokenBucket'))->getValue($method->invoke($factory, $client, 14, 10));
+
+        $this->assertSame($isInRedis, $bucket instanceof RedisTokenBucket);
+    }
+
+    /**
+     * @return array<string, array{string|null, bool}>
+     */
+    public static function provideRateLimitAddresses(): array
+    {
+        return [
+            'no address' => [null, false],
+            'an address' => ['redis://redis', true],
+        ];
     }
 
     /**

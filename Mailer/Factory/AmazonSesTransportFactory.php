@@ -8,6 +8,7 @@ use Aws\Credentials\Credentials;
 use Aws\SesV2\SesV2Client;
 use Doctrine\ORM\EntityManagerInterface;
 use Mautic\EmailBundle\Model\TransportCallback;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RedisTokenBucket;
 use MauticPlugin\AmazonSesBundle\Mailer\Transport\AmazonSesTransport;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
@@ -37,19 +38,28 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
     private PathsHelper $pathsHelper;
     private EntityManagerInterface $entityManager;
     private int $inlineRetries = self::DEFAULT_INLINE_RETRIES;
+    private ?RedisTokenBucket $redisTokenBucket = null;
 
+    /**
+     * @param string|null $rateLimitDsn Redis address of the shared send limit, null to keep the limit in a file in Mautic's cache folder
+     */
     public function __construct(
         TransportCallback $transportCallback,
         EventDispatcherInterface $eventDispatcher,
         TranslatorInterface $translator,
         EntityManagerInterface $entityManager,
         PathsHelper $pathsHelper,
-        ?LoggerInterface $logger = null
+        ?LoggerInterface $logger = null,
+        ?string $rateLimitDsn = null
     ) {
         parent::__construct($eventDispatcher, null, $logger);
         $this->translator = $translator;
         $this->entityManager = $entityManager;
         $this->pathsHelper = $pathsHelper;
+
+        if (null !== $rateLimitDsn) {
+            $this->redisTokenBucket = new RedisTokenBucket($rateLimitDsn, $logger);
+        }
     }
 
     protected function getSupportedSchemes(): array
@@ -114,7 +124,8 @@ class AmazonSesTransportFactory extends AbstractTransportFactory
             $this->pathsHelper,
             $this->dispatcher,
             $this->logger,
-            ['maxSendRate' => $effectiveRate, 'batchMultiplier' => $batchMultiplier, 'inlineRetries' => $this->inlineRetries]
+            ['maxSendRate' => $effectiveRate, 'batchMultiplier' => $batchMultiplier, 'inlineRetries' => $this->inlineRetries],
+            $this->redisTokenBucket
         );
     }
 

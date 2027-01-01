@@ -20,6 +20,8 @@ use Mautic\EmailBundle\Mailer\Message\MauticMessage;
 use Mautic\EmailBundle\Mailer\Transport\TokenTransportInterface;
 use Mautic\EmailBundle\Mailer\Transport\TokenTransportTrait;
 use MauticPlugin\AmazonSesBundle\Helper\MauticEmailId;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RateLimitUnavailableException;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RedisTokenBucket;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Mailer\Exception\TransportException;
@@ -109,6 +111,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         ?EventDispatcherInterface $dispatcher = null,
         ?LoggerInterface $logger = null,
         $settings = [],
+        private ?RedisTokenBucket $redisTokenBucket = null,
     ) {
         parent::__construct($dispatcher, $logger);
         $this->logger     = $logger;
@@ -187,7 +190,11 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                     $batchFailures = [];
 
                     // Acquire tokens — brief lock (~30µs), then send with NO lock held
-                    $this->acquireTokens($bucketFile, count($batchCommands), $rate);
+                    if (null === $this->redisTokenBucket) {
+                        $this->acquireTokens($bucketFile, count($batchCommands), $rate);
+                    } else {
+                        $this->redisTokenBucket->acquire(count($batchCommands), $rate, $bi > 0);
+                    }
 
                     $pool = new CommandPool($this->client, $batchCommands, [
                         'concurrency' => count($batchCommands),
@@ -273,6 +280,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
             }
         } catch (AwsException $exception) {
             throw new TransportException(sprintf('Unable to send an email: %s.', $this->describeFailure($exception)), 0, $exception);
+        } catch (RateLimitUnavailableException $exception) {
+            throw $exception;
         } catch (\Exception $exception) {
             $this->logger->info($exception);
             throw new TransportException(sprintf('Unable to send an email: %s .', $exception->getMessage()), 0, $exception);
