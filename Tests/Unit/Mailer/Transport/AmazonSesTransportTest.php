@@ -17,6 +17,8 @@ use Mautic\EmailBundle\Entity\Email as MauticEmail;
 use Mautic\EmailBundle\Mailer\Message\MauticMessage;
 use Mautic\LeadBundle\Entity\Lead;
 use MauticPlugin\AmazonSesBundle\Mailer\Factory\AmazonSesTransportFactory;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RateLimitUnavailableException;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RedisTokenBucket;
 use MauticPlugin\AmazonSesBundle\Mailer\Transport\AmazonSesTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -27,6 +29,7 @@ use Symfony\Component\Mailer\Envelope;
 use Symfony\Component\Mailer\Exception\TransportException;
 use Symfony\Component\Mailer\SentMessage;
 use Symfony\Component\Mailer\Transport\Dsn;
+use Symfony\Component\Messenger\Exception\RecoverableExceptionInterface;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
 
@@ -412,6 +415,83 @@ class AmazonSesTransportTest extends TestCase
             );
             $this->assertInstanceOf(TransportException::class, $exception->getPrevious());
         }
+    }
+
+    public function testRedisTokenBucketReplacesTheFile(): void
+    {
+        $acquired = [];
+        $bucket   = $this->createMock(RedisTokenBucket::class);
+        $bucket->method('acquire')->willReturnCallback(static function (int $tokens, int $rate, bool $isPartlySent) use (&$acquired): void {
+            $acquired[] = [$tokens, $rate, $isPartlySent];
+        });
+        $handler = new MockHandler([new Result(['MessageId' => 'a']), new Result(['MessageId' => 'b'])]);
+        $message = $this->sendableMessage()->html('<p>Test</p>');
+        $message->addMetadata('a@example.com', ['name' => '', 'hashId' => 'hash-a', 'tokens' => []]);
+        $message->addMetadata('b@example.com', ['name' => '', 'hashId' => 'hash-b', 'tokens' => []]);
+
+        $this->createTransportForClient($this->createClient($handler), ['maxSendRate' => 10], '/nonexistent-ses-cache-dir', null, $bucket)->send($message);
+
+        $this->assertSame([[1, 10, false], [1, 10, true]], $acquired);
+        $this->assertCount(0, $handler);
+    }
+
+    public function testRedisOutageAfterARejectedBatchAllowsRequeue(): void
+    {
+        $bucket = $this->createMock(RedisTokenBucket::class);
+        $bucket->expects($this->exactly(2))->method('acquire')->with(1, 10, false)
+            ->willReturnOnConsecutiveCalls(null, $this->throwException(new RateLimitUnavailableException('Redis unavailable')));
+        $handler = new MockHandler([self::sesError(400, 'MessageRejected', 'Rejected'), new Result(['MessageId' => 'b'])]);
+        $message = $this->sendableMessage()->html('<p>Test</p>');
+        $message->addMetadata('a@example.com', ['name' => '', 'hashId' => 'hash-a', 'tokens' => []]);
+        $message->addMetadata('b@example.com', ['name' => '', 'hashId' => 'hash-b', 'tokens' => []]);
+
+        $this->expectException(RateLimitUnavailableException::class);
+        try {
+            $this->createTransportForClient($this->createClient($handler), ['maxSendRate' => 10], null, null, $bucket)->send($message);
+        } finally {
+            $this->assertCount(1, $handler);
+        }
+    }
+
+    public function testRedisLimitAppliesToInlineRetriesAndTracksSuccessfulRetry(): void
+    {
+        $acquired = [];
+        $bucket = $this->createMock(RedisTokenBucket::class);
+        $bucket->method('acquire')->willReturnCallback(static function (int $tokens, int $rate, bool $isPartlySent) use (&$acquired): void {
+            $acquired[] = [$tokens, $rate, $isPartlySent];
+        });
+        $handler = new MockHandler([
+            self::sesError(429, 'ThrottlingException', 'Too many requests'),
+            new Result(['MessageId' => 'a']),
+            new Result(['MessageId' => 'b']),
+        ]);
+        $message = $this->sendableMessage()->html('<p>Test</p>');
+        $message->addMetadata('a@example.com', ['name' => '', 'hashId' => 'hash-a', 'tokens' => []]);
+        $message->addMetadata('b@example.com', ['name' => '', 'hashId' => 'hash-b', 'tokens' => []]);
+
+        $this->createTransportForClient($this->createClient($handler), ['maxSendRate' => 10], null, null, $bucket)->send($message);
+
+        $this->assertSame([[1, 10, false], [1, 10, false], [1, 10, true]], $acquired);
+        $this->assertCount(0, $handler);
+    }
+
+    public function testUnavailableSendLimitReachesMessengerAndNothingIsSent(): void
+    {
+        $unavailable = new RateLimitUnavailableException('Unable to read the SES send limit from Redis');
+        $bucket      = $this->createMock(RedisTokenBucket::class);
+        $bucket->method('acquire')->willThrowException($unavailable);
+        $handler   = new MockHandler([new Result(['MessageId' => 'id'])]);
+        $transport = $this->createTransportForClient($this->createClient($handler), [], null, null, $bucket);
+
+        try {
+            $transport->send($this->sendableMessage());
+            $this->fail('Expected RateLimitUnavailableException.');
+        } catch (RateLimitUnavailableException $exception) {
+            $this->assertSame($unavailable, $exception);
+            $this->assertInstanceOf(RecoverableExceptionInterface::class, $exception);
+        }
+
+        $this->assertCount(1, $handler);
     }
 
     public function testUnexpectedSendErrorIsKeptAsPrevious(): void
@@ -863,15 +943,23 @@ class AmazonSesTransportTest extends TestCase
         int|array $sdkRetries = 0,
         ?LoggerInterface $logger = null,
     ): AmazonSesTransport {
-        $client = new SesV2Client([
+        return $this->createTransportForClient($this->createClient($handler, $sdkRetries), [], $cacheDir, $logger);
+    }
+
+    /**
+     * Creates an SES client that sends through the SDK mock handler.
+     *
+     * @param int|array<string, mixed> $sdkRetries SDK "retries" client option, 0 disables SDK retries
+     */
+    private function createClient(MockHandler $handler, int|array $sdkRetries = 0): SesV2Client
+    {
+        return new SesV2Client([
             'version'     => 'latest',
             'region'      => 'eu-west-1',
             'credentials' => ['key' => 'access-key', 'secret' => 'secret-key'],
             'handler'     => $handler,
             'retries'     => $sdkRetries,
         ]);
-
-        return $this->createTransportForClient($client, [], $cacheDir, $logger);
     }
 
     /**
@@ -884,12 +972,13 @@ class AmazonSesTransportTest extends TestCase
         array $settings = [],
         ?string $cacheDir = null,
         ?LoggerInterface $logger = null,
+        ?RedisTokenBucket $redisTokenBucket = null,
     ): AmazonSesTransport {
         $pathsHelper = $this->createMock(PathsHelper::class);
         $pathsHelper->method('getSystemPath')->willReturn($cacheDir ?? sys_get_temp_dir());
         $settings += ['maxSendRate' => 1000];
 
-        return new class($client, $this->createMock(EntityManagerInterface::class), $pathsHelper, $this->createMock(EventDispatcherInterface::class), $logger ?? new NullLogger(), $settings) extends AmazonSesTransport {
+        return new class($client, $this->createMock(EntityManagerInterface::class), $pathsHelper, $this->createMock(EventDispatcherInterface::class), $logger ?? new NullLogger(), $settings, $redisTokenBucket) extends AmazonSesTransport {
             protected function sleepBeforeRetry(int $microseconds): void
             {
             }

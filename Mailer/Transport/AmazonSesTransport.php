@@ -13,13 +13,14 @@ namespace MauticPlugin\AmazonSesBundle\Mailer\Transport;
 use Aws\CommandPool;
 use Aws\Credentials\Credentials;
 use Aws\Exception\AwsException;
-use Aws\Result;
 use Aws\SesV2\SesV2Client;
 use Mautic\EmailBundle\Helper\MailHelper;
 use Mautic\EmailBundle\Mailer\Message\MauticMessage;
 use Mautic\EmailBundle\Mailer\Transport\TokenTransportInterface;
 use Mautic\EmailBundle\Mailer\Transport\TokenTransportTrait;
 use MauticPlugin\AmazonSesBundle\Helper\MauticEmailId;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RateLimitUnavailableException;
+use MauticPlugin\AmazonSesBundle\Mailer\RateLimit\RedisTokenBucket;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Mailer\Exception\TransportException;
@@ -109,6 +110,7 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
         ?EventDispatcherInterface $dispatcher = null,
         ?LoggerInterface $logger = null,
         $settings = [],
+        private ?RedisTokenBucket $redisTokenBucket = null,
     ) {
         parent::__construct($dispatcher, $logger);
         $this->logger     = $logger;
@@ -183,16 +185,25 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                 $bucketFile = $this->pathsHelper->getSystemPath('cache', true) . '/ses_token_bucket.json';
                 $inlineRetries = max(0, (int) ($this->settings['inlineRetries'] ?? 3));
 
-                foreach ($batches as $bi => $batchCommands) {
+                // A failed batch alone does not make requeuing unsafe. Track SES acceptance, including retries.
+                $isPartlySent = false;
+                $markSent = static function () use (&$isPartlySent): void {
+                    $isPartlySent = true;
+                };
+
+                foreach ($batches as $batchCommands) {
                     $batchFailures = [];
 
                     // Acquire tokens — brief lock (~30µs), then send with NO lock held
-                    $this->acquireTokens($bucketFile, count($batchCommands), $rate);
+                    if (null === $this->redisTokenBucket) {
+                        $this->acquireTokens($bucketFile, count($batchCommands), $rate);
+                    } else {
+                        $this->redisTokenBucket->acquire(count($batchCommands), $rate, $isPartlySent);
+                    }
 
                     $pool = new CommandPool($this->client, $batchCommands, [
                         'concurrency' => count($batchCommands),
-                        'fulfilled' => function (Result $result, $iteratorId) {
-                        },
+                        'fulfilled' => $markSent,
                         'rejected' => function (\Throwable $reason, $iteratorId) use ($batchCommands, &$batchFailures) {
                             $batchFailures[] = ['command' => $batchCommands[$iteratorId], 'reason' => $reason];
                             $data = $batchCommands[$iteratorId]->toArray();
@@ -229,11 +240,11 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                             $retryDelay *= 2;
 
                             $retryCommands = array_column($batchFailures, 'command');
+                            $this->redisTokenBucket?->acquire(count($retryCommands), $rate, $isPartlySent);
                             $batchFailures = [];
                             $retryPool = new CommandPool($this->client, $retryCommands, [
                                 'concurrency' => count($retryCommands),
-                                'fulfilled' => function (Result $result, $iteratorId) {
-                                },
+                                'fulfilled' => $markSent,
                                 'rejected' => function (\Throwable $reason, $iteratorId) use ($retryCommands, &$batchFailures) {
                                     $batchFailures[] = ['command' => $retryCommands[$iteratorId], 'reason' => $reason];
                                     $data = $retryCommands[$iteratorId]->toArray();
@@ -273,6 +284,8 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
             }
         } catch (AwsException $exception) {
             throw new TransportException(sprintf('Unable to send an email: %s.', $this->describeFailure($exception)), 0, $exception);
+        } catch (RateLimitUnavailableException $exception) {
+            throw $exception;
         } catch (\Exception $exception) {
             $this->logger->info($exception);
             throw new TransportException(sprintf('Unable to send an email: %s .', $exception->getMessage()), 0, $exception);
