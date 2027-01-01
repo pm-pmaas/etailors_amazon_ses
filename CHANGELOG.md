@@ -5,8 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
 ## [Unreleased]
+
+## [1.0.48] - 2027-01-01
 ### Added
-- Added the `amazon_ses_rate_limit_dsn` setting to share the send limit between email workers on several servers through Redis.
+- Added the optional `amazon_ses_rate_limit_dsn` setting to share the send limit across servers through Redis, including inline retries ([#180](https://github.com/pm-pmaas/etailors_amazon_ses/pull/180)).
+
+### Fixed
+- Excluded local Composer dependencies from Symfony service discovery.
 
 ## [1.0.47] - 2026-12-27
 ### Added

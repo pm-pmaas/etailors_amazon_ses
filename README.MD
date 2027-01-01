@@ -205,7 +205,9 @@ All workers share the send limit through a file in Mautic's cache folder. Worker
 
 The environment variable `MAUTIC_AMAZON_SES_RATE_LIMIT_DSN` works too. The address has the [format of Symfony's Redis cache](https://symfony.com/doc/current/components/cache/adapters/redis_adapter.html#configure-the-connection), and special characters in the password must be URL-encoded, with each percent sign written twice, such as `%%40` for `@`, because Mautic reads `%name%` in a setting as another setting. Give Mautic installations with different SES accounts their own Redis database.
 
-While Redis cannot be reached, nothing is sent. An email worker tries again for 30 seconds, then puts the email back in the queue until Redis is back.
+The plugin checks Redis before each batch and each inline retry. If Redis is unavailable before SES has accepted any recipient, an email worker retries for about 30 seconds, then asks Messenger to retry the message. A web request fails on the first Redis error in this case.
+
+Once SES has accepted a recipient, the sender waits indefinitely for Redis to recover and then continues with the remaining recipients. Requeuing the entire message could send duplicates. Monitor Redis availability and the worker logs, especially before restarting a waiting worker.
 
 ---
 

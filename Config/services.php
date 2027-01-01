@@ -29,6 +29,7 @@ return static function (ContainerConfigurator $configurator) {
         ->autoconfigure();
 
     $excludes = [
+        'vendor',
         'Mailer/RateLimit',
         'Mailer/Transport/AmazonSesTransport.php',
     ];

@@ -13,7 +13,6 @@ namespace MauticPlugin\AmazonSesBundle\Mailer\Transport;
 use Aws\CommandPool;
 use Aws\Credentials\Credentials;
 use Aws\Exception\AwsException;
-use Aws\Result;
 use Aws\SesV2\SesV2Client;
 use Mautic\EmailBundle\Helper\MailHelper;
 use Mautic\EmailBundle\Mailer\Message\MauticMessage;
@@ -186,20 +185,25 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                 $bucketFile = $this->pathsHelper->getSystemPath('cache', true) . '/ses_token_bucket.json';
                 $inlineRetries = max(0, (int) ($this->settings['inlineRetries'] ?? 3));
 
-                foreach ($batches as $bi => $batchCommands) {
+                // A failed batch alone does not make requeuing unsafe. Track SES acceptance, including retries.
+                $isPartlySent = false;
+                $markSent = static function () use (&$isPartlySent): void {
+                    $isPartlySent = true;
+                };
+
+                foreach ($batches as $batchCommands) {
                     $batchFailures = [];
 
                     // Acquire tokens — brief lock (~30µs), then send with NO lock held
                     if (null === $this->redisTokenBucket) {
                         $this->acquireTokens($bucketFile, count($batchCommands), $rate);
                     } else {
-                        $this->redisTokenBucket->acquire(count($batchCommands), $rate, $bi > 0);
+                        $this->redisTokenBucket->acquire(count($batchCommands), $rate, $isPartlySent);
                     }
 
                     $pool = new CommandPool($this->client, $batchCommands, [
                         'concurrency' => count($batchCommands),
-                        'fulfilled' => function (Result $result, $iteratorId) {
-                        },
+                        'fulfilled' => $markSent,
                         'rejected' => function (\Throwable $reason, $iteratorId) use ($batchCommands, &$batchFailures) {
                             $batchFailures[] = ['command' => $batchCommands[$iteratorId], 'reason' => $reason];
                             $data = $batchCommands[$iteratorId]->toArray();
@@ -236,11 +240,11 @@ class AmazonSesTransport extends AbstractTransport implements TokenTransportInte
                             $retryDelay *= 2;
 
                             $retryCommands = array_column($batchFailures, 'command');
+                            $this->redisTokenBucket?->acquire(count($retryCommands), $rate, $isPartlySent);
                             $batchFailures = [];
                             $retryPool = new CommandPool($this->client, $retryCommands, [
                                 'concurrency' => count($retryCommands),
-                                'fulfilled' => function (Result $result, $iteratorId) {
-                                },
+                                'fulfilled' => $markSent,
                                 'rejected' => function (\Throwable $reason, $iteratorId) use ($retryCommands, &$batchFailures) {
                                     $batchFailures[] = ['command' => $retryCommands[$iteratorId], 'reason' => $reason];
                                     $data = $retryCommands[$iteratorId]->toArray();

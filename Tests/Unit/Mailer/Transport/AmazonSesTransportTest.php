@@ -435,6 +435,46 @@ class AmazonSesTransportTest extends TestCase
         $this->assertCount(0, $handler);
     }
 
+    public function testRedisOutageAfterARejectedBatchAllowsRequeue(): void
+    {
+        $bucket = $this->createMock(RedisTokenBucket::class);
+        $bucket->expects($this->exactly(2))->method('acquire')->with(1, 10, false)
+            ->willReturnOnConsecutiveCalls(null, $this->throwException(new RateLimitUnavailableException('Redis unavailable')));
+        $handler = new MockHandler([self::sesError(400, 'MessageRejected', 'Rejected'), new Result(['MessageId' => 'b'])]);
+        $message = $this->sendableMessage()->html('<p>Test</p>');
+        $message->addMetadata('a@example.com', ['name' => '', 'hashId' => 'hash-a', 'tokens' => []]);
+        $message->addMetadata('b@example.com', ['name' => '', 'hashId' => 'hash-b', 'tokens' => []]);
+
+        $this->expectException(RateLimitUnavailableException::class);
+        try {
+            $this->createTransportForClient($this->createClient($handler), ['maxSendRate' => 10], null, null, $bucket)->send($message);
+        } finally {
+            $this->assertCount(1, $handler);
+        }
+    }
+
+    public function testRedisLimitAppliesToInlineRetriesAndTracksSuccessfulRetry(): void
+    {
+        $acquired = [];
+        $bucket = $this->createMock(RedisTokenBucket::class);
+        $bucket->method('acquire')->willReturnCallback(static function (int $tokens, int $rate, bool $isPartlySent) use (&$acquired): void {
+            $acquired[] = [$tokens, $rate, $isPartlySent];
+        });
+        $handler = new MockHandler([
+            self::sesError(429, 'ThrottlingException', 'Too many requests'),
+            new Result(['MessageId' => 'a']),
+            new Result(['MessageId' => 'b']),
+        ]);
+        $message = $this->sendableMessage()->html('<p>Test</p>');
+        $message->addMetadata('a@example.com', ['name' => '', 'hashId' => 'hash-a', 'tokens' => []]);
+        $message->addMetadata('b@example.com', ['name' => '', 'hashId' => 'hash-b', 'tokens' => []]);
+
+        $this->createTransportForClient($this->createClient($handler), ['maxSendRate' => 10], null, null, $bucket)->send($message);
+
+        $this->assertSame([[1, 10, false], [1, 10, false], [1, 10, true]], $acquired);
+        $this->assertCount(0, $handler);
+    }
+
     public function testUnavailableSendLimitReachesMessengerAndNothingIsSent(): void
     {
         $unavailable = new RateLimitUnavailableException('Unable to read the SES send limit from Redis');
